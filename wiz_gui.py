@@ -401,15 +401,18 @@ class WizCyberStudioQt(QMainWindow):
         main_layout.addWidget(self.tabs)
 
         self.tab_controls = QWidget()
-        self.tab_sync = QWidget()
+        self.tab_music = QWidget()
+        self.tab_screen = QWidget()
         self.tab_logs = QWidget()
 
         self.tabs.addTab(self.tab_controls, "🎛️ STUDIO CONTROLS")
-        self.tabs.addTab(self.tab_sync, "⚡ SMART SYNC HUB")
+        self.tabs.addTab(self.tab_music, "🎵 MUSIC BEAT SYNC")
+        self.tabs.addTab(self.tab_screen, "🖥️ SCREEN MATCH")
         self.tabs.addTab(self.tab_logs, "📊 TELEMETRY")
 
         self.setup_tab_controls()
-        self.setup_tab_sync()
+        self.setup_tab_music()
+        self.setup_tab_screen()
         self.setup_tab_logs()
 
     def setup_tab_controls(self):
@@ -499,56 +502,15 @@ class WizCyberStudioQt(QMainWindow):
         preset_layout.addLayout(preset_row)
         layout.addWidget(preset_card)
 
-    def setup_tab_sync(self):
-        layout = QVBoxLayout(self.tab_sync)
+    def setup_tab_music(self):
+        layout = QVBoxLayout(self.tab_music)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        # Latency / Refresh Rate Knob Card
-        latency_card = QFrame(self)
-        latency_card.setObjectName("Card")
-        l_layout = QVBoxLayout(latency_card)
-        l_layout.setContentsMargins(12, 10, 12, 10)
+        self.music_chk = QCheckBox("🎵 ENABLE MUSIC BEAT SYNC", self)
+        self.music_chk.toggled.connect(self.on_music_sync_toggle)
+        layout.addWidget(self.music_chk)
 
-        l_hdr = QHBoxLayout()
-        l_hdr.addWidget(QLabel("⚡ LATENCY & REFRESH RATE KNOB", self))
-        l_hdr.addStretch()
-        self.latency_lbl = QLabel("20 ms (50 FPS)", self)
-        self.latency_lbl.setStyleSheet("color: #a6e3a1; font-weight: bold; font-family: Consolas;")
-        l_hdr.addWidget(self.latency_lbl)
-        l_layout.addLayout(l_hdr)
-
-        self.latency_slider = QSlider(Qt.Horizontal, self)
-        self.latency_slider.setRange(10, 250)
-        self.latency_slider.setValue(20)
-        self.latency_slider.valueChanged.connect(self.on_latency_knob_change)
-        l_layout.addWidget(self.latency_slider)
-
-        layout.addWidget(latency_card)
-
-        # Sync Brightness Control Card
-        bright_sync_card = QFrame(self)
-        bright_sync_card.setObjectName("Card")
-        b_sync_layout = QVBoxLayout(bright_sync_card)
-        b_sync_layout.setContentsMargins(12, 10, 12, 10)
-
-        b_hdr = QHBoxLayout()
-        b_hdr.addWidget(QLabel("SMART SYNC BRIGHTNESS INTENSITY", self))
-        b_hdr.addStretch()
-        self.bright_lbl_2 = QLabel("100%", self)
-        self.bright_lbl_2.setStyleSheet("color: #89b4fa; font-weight: bold;")
-        b_hdr.addWidget(self.bright_lbl_2)
-        b_sync_layout.addLayout(b_hdr)
-
-        self.bright_slider_2 = QSlider(Qt.Horizontal, self)
-        self.bright_slider_2.setRange(0, 100)
-        self.bright_slider_2.setValue(100)
-        self.bright_slider_2.valueChanged.connect(self.sync_brightness_from_slider)
-        b_sync_layout.addWidget(self.bright_slider_2)
-
-        layout.addWidget(bright_sync_card)
-
-        # Audio Source Card
         audio_card = QFrame(self)
         audio_card.setObjectName("Card")
         audio_layout = QVBoxLayout(audio_card)
@@ -558,7 +520,7 @@ class WizCyberStudioQt(QMainWindow):
         self.audio_group = QButtonGroup(self)
         audio_row = QHBoxLayout()
         
-        self.radio_sys = QRadioButton("🎧 LAPTOP SYSTEM AUDIO (WASAPI)", self)
+        self.radio_sys = QRadioButton("🎧 LAPTOP SYSTEM AUDIO", self)
         self.radio_sys.setChecked(True)
         self.radio_mic = QRadioButton("🎙️ MICROPHONE", self)
 
@@ -569,10 +531,8 @@ class WizCyberStudioQt(QMainWindow):
         audio_row.addWidget(self.radio_sys)
         audio_row.addWidget(self.radio_mic)
         audio_layout.addLayout(audio_row)
-
         layout.addWidget(audio_card)
 
-        # Strobing Presets Card
         strobe_card = QFrame(self)
         strobe_card.setObjectName("Card")
         strobe_layout = QVBoxLayout(strobe_card)
@@ -582,8 +542,8 @@ class WizCyberStudioQt(QMainWindow):
         self.strobe_group = QButtonGroup(self)
         strobe_row = QHBoxLayout()
 
-        self.radio_high = QRadioButton("🔥 HIGH (CLUB)", self)
-        self.radio_low = QRadioButton("🍃 LOW (CHILL)", self)
+        self.radio_high = QRadioButton("🔥 HIGH", self)
+        self.radio_low = QRadioButton("🍃 LOW", self)
         self.radio_def = QRadioButton("⚡ DEFAULT", self)
         self.radio_def.setChecked(True)
 
@@ -596,36 +556,188 @@ class WizCyberStudioQt(QMainWindow):
         strobe_row.addWidget(self.radio_low)
         strobe_row.addWidget(self.radio_def)
         strobe_layout.addLayout(strobe_row)
-
         layout.addWidget(strobe_card)
 
-        # Sync Engines Card
-        sync_card = QFrame(self)
-        sync_card.setObjectName("Card")
-        sync_layout = QVBoxLayout(sync_card)
-        sync_layout.setContentsMargins(12, 10, 12, 10)
-        sync_layout.addWidget(QLabel("SMART SYNC ENGINES", self))
+        theme_card = QFrame(self)
+        theme_card.setObjectName("Card")
+        theme_layout = QVBoxLayout(theme_card)
+        theme_layout.setContentsMargins(12, 10, 12, 10)
+        theme_layout.addWidget(QLabel("COLOR THEME", self))
 
-        self.screen_chk = QCheckBox("🖥️ SCREEN MATCH (AMBILIGHT)", self)
-        self.screen_chk.toggled.connect(self.on_screen_sync_toggle)
-        sync_layout.addWidget(self.screen_chk)
+        theme_row = QHBoxLayout()
+        themes = [("Rainbow", "rainbow"), ("Club", "club"), ("Fire", "fire"), ("Ocean", "ocean"), ("Sesh", "sesh")]
+        self.theme_btns = {}
+        for label, key in themes:
+            btn = QPushButton(label, self)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _, k=key: self.on_theme_select(k))
+            theme_row.addWidget(btn)
+            self.theme_btns[key] = btn
+        self.theme_btns['rainbow'].setChecked(True)
+        theme_layout.addLayout(theme_row)
+        layout.addWidget(theme_card)
 
-        self.music_chk = QCheckBox("🎵 MUSIC BEAT SYNC", self)
-        self.music_chk.toggled.connect(self.on_music_sync_toggle)
-        sync_layout.addWidget(self.music_chk)
+        shared_card = QFrame(self)
+        shared_card.setObjectName("Card")
+        shared_layout = QVBoxLayout(shared_card)
+        shared_layout.setContentsMargins(12, 10, 12, 10)
+        
+        shared_layout.addWidget(QLabel("SHARED SYNC SETTINGS", self))
 
-        self.alerts_chk = QCheckBox("🔔 NOTIFICATION ALERTS OVERLAY", self)
-        self.alerts_chk.setChecked(True)
-        sync_layout.addWidget(self.alerts_chk)
+        l_hdr = QHBoxLayout()
+        l_hdr.addWidget(QLabel("⚡ LATENCY KNOB", self))
+        l_hdr.addStretch()
+        self.latency_lbl_music = QLabel("20 ms (50 FPS)", self)
+        self.latency_lbl_music.setStyleSheet("color: #a6e3a1; font-weight: bold;")
+        l_hdr.addWidget(self.latency_lbl_music)
+        shared_layout.addLayout(l_hdr)
 
-        layout.addWidget(sync_card)
+        self.latency_slider_music = QSlider(Qt.Horizontal, self)
+        self.latency_slider_music.setRange(10, 250)
+        self.latency_slider_music.setValue(20)
+        self.latency_slider_music.valueChanged.connect(self.on_latency_knob_change)
+        shared_layout.addWidget(self.latency_slider_music)
 
-        # Trigger Test Alert Button
-        test_alert_btn = QPushButton("🚨 TEST NOTIFICATION FLASH ALERT", self)
+        b_hdr = QHBoxLayout()
+        b_hdr.addWidget(QLabel("BRIGHTNESS INTENSITY", self))
+        b_hdr.addStretch()
+        self.bright_lbl_3 = QLabel("100%", self)
+        self.bright_lbl_3.setStyleSheet("color: #89b4fa; font-weight: bold;")
+        b_hdr.addWidget(self.bright_lbl_3)
+        shared_layout.addLayout(b_hdr)
+
+        self.bright_slider_3 = QSlider(Qt.Horizontal, self)
+        self.bright_slider_3.setRange(0, 100)
+        self.bright_slider_3.setValue(100)
+        self.bright_slider_3.valueChanged.connect(self.sync_brightness_from_slider)
+        shared_layout.addWidget(self.bright_slider_3)
+
+        self.alerts_chk_music = QCheckBox("🔔 ENABLE NOTIFICATION FLASH ALERTS", self)
+        self.alerts_chk_music.setChecked(True)
+        self.alerts_chk_music.toggled.connect(self.on_alerts_toggle)
+        shared_layout.addWidget(self.alerts_chk_music)
+
+        test_alert_btn = QPushButton("🚨 TEST NOTIFICATION", self)
         test_alert_btn.setObjectName("AlertBtn")
-        test_alert_btn.setMinimumHeight(38)
+        test_alert_btn.setMinimumHeight(30)
         test_alert_btn.clicked.connect(self.trigger_test_alert)
-        layout.addWidget(test_alert_btn)
+        shared_layout.addWidget(test_alert_btn)
+
+        layout.addWidget(shared_card)
+        layout.addStretch()
+
+    def setup_tab_screen(self):
+        layout = QVBoxLayout(self.tab_screen)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        self.screen_chk = QCheckBox("🖥️ ENABLE SCREEN MATCH", self)
+        self.screen_chk.toggled.connect(self.on_screen_sync_toggle)
+        layout.addWidget(self.screen_chk)
+
+        spatial_card = QFrame(self)
+        spatial_card.setObjectName("Card")
+        spatial_layout = QVBoxLayout(spatial_card)
+        spatial_layout.setContentsMargins(12, 10, 12, 10)
+        
+        hdr = QLabel("SPATIAL BULB ARRANGEMENT (EDGE SYNC)", self)
+        spatial_layout.addWidget(hdr)
+
+        self.spatial_container = QWidget(self)
+        self.spatial_container.setFixedSize(500, 300)
+        self.spatial_container.setStyleSheet("background-color: #11111b; border: 1px solid #2a2a3e; border-radius: 8px;")
+
+        laptop_lbl = QLabel("LAPTOP", self.spatial_container)
+        laptop_lbl.setAlignment(Qt.AlignCenter)
+        laptop_lbl.setGeometry(150, 200, 200, 100)
+        laptop_lbl.setStyleSheet("background-color: #45475a; color: #11111b; font-weight: bold; font-size: 16px; border-radius: 4px;")
+
+        self.spatial_btns = {}
+        def create_spatial_btn(name, id_str, x, y, w, h):
+            btn = QPushButton(name, self.spatial_container)
+            btn.setGeometry(x, y, w, h)
+            btn.setStyleSheet("background-color: #313244; color: #a6adc8; border-radius: 20px; font-weight: bold;")
+            btn.clicked.connect(lambda _, s=id_str: self.on_spatial_select(s))
+            self.spatial_btns[id_str] = btn
+
+        create_spatial_btn("L", "mid_left", 30, 140, 60, 80)
+        create_spatial_btn("TL", "top_left", 60, 30, 80, 50)
+        
+        create_spatial_btn("TC", "top_center", 200, 20, 100, 40)
+        create_spatial_btn("ALL", "full_screen", 200, 120, 100, 40)
+
+        create_spatial_btn("TR", "top_right", 360, 30, 80, 50)
+        create_spatial_btn("R", "mid_right", 410, 140, 60, 80)
+
+        self.active_spatial = 'full_screen'
+
+        spatial_layout.addWidget(self.spatial_container, alignment=Qt.AlignCenter)
+        layout.addWidget(spatial_card)
+
+        shared_card = QFrame(self)
+        shared_card.setObjectName("Card")
+        shared_layout = QVBoxLayout(shared_card)
+        shared_layout.setContentsMargins(12, 10, 12, 10)
+        
+        shared_layout.addWidget(QLabel("SHARED SYNC SETTINGS", self))
+
+        l_hdr = QHBoxLayout()
+        l_hdr.addWidget(QLabel("⚡ LATENCY KNOB", self))
+        l_hdr.addStretch()
+        self.latency_lbl = QLabel("20 ms (50 FPS)", self)
+        self.latency_lbl.setStyleSheet("color: #a6e3a1; font-weight: bold;")
+        l_hdr.addWidget(self.latency_lbl)
+        shared_layout.addLayout(l_hdr)
+
+        self.latency_slider = QSlider(Qt.Horizontal, self)
+        self.latency_slider.setRange(10, 250)
+        self.latency_slider.setValue(20)
+        self.latency_slider.valueChanged.connect(self.on_latency_knob_change)
+        shared_layout.addWidget(self.latency_slider)
+
+        b_hdr = QHBoxLayout()
+        b_hdr.addWidget(QLabel("BRIGHTNESS INTENSITY", self))
+        b_hdr.addStretch()
+        self.bright_lbl_2 = QLabel("100%", self)
+        self.bright_lbl_2.setStyleSheet("color: #89b4fa; font-weight: bold;")
+        b_hdr.addWidget(self.bright_lbl_2)
+        shared_layout.addLayout(b_hdr)
+
+        self.bright_slider_2 = QSlider(Qt.Horizontal, self)
+        self.bright_slider_2.setRange(0, 100)
+        self.bright_slider_2.setValue(100)
+        self.bright_slider_2.valueChanged.connect(self.sync_brightness_from_slider)
+        shared_layout.addWidget(self.bright_slider_2)
+
+        self.alerts_chk = QCheckBox("🔔 ENABLE NOTIFICATION FLASH ALERTS", self)
+        self.alerts_chk.setChecked(True)
+        self.alerts_chk.toggled.connect(self.on_alerts_toggle)
+        shared_layout.addWidget(self.alerts_chk)
+
+        test_alert_btn = QPushButton("🚨 TEST NOTIFICATION", self)
+        test_alert_btn.setObjectName("AlertBtn")
+        test_alert_btn.setMinimumHeight(30)
+        test_alert_btn.clicked.connect(self.trigger_test_alert)
+        shared_layout.addWidget(test_alert_btn)
+
+        layout.addWidget(shared_card)
+        layout.addStretch()
+        
+        # Initial ui color update
+        self.update_spatial_ui()
+
+    def on_spatial_select(self, region_id):
+        self.active_spatial = region_id
+        self.screen_sync.set_capture_region(region_id)
+        self.update_spatial_ui()
+        self.log_status(f"Bulb spatially anchored to: {region_id.upper()}")
+
+    def update_spatial_ui(self):
+        for k, btn in self.spatial_btns.items():
+            if k == self.active_spatial:
+                btn.setStyleSheet("background-color: #f9e2af; color: #11111b; border-radius: 20px; font-weight: bold; border: 2px solid #ffffff;")
+            else:
+                btn.setStyleSheet("background-color: #313244; color: #a6adc8; border-radius: 20px; font-weight: bold;")
 
     def setup_tab_logs(self):
         layout = QVBoxLayout(self.tab_logs)
@@ -638,7 +750,18 @@ class WizCyberStudioQt(QMainWindow):
     def on_latency_knob_change(self, ms_val: int):
         self.latency_ms_val = ms_val
         fps = int(1000.0 / ms_val)
-        self.latency_lbl.setText(f"{ms_val} ms ({fps} FPS)")
+        
+        if hasattr(self, 'latency_lbl'):
+            self.latency_lbl.setText(f"{ms_val} ms ({fps} FPS)")
+            self.latency_slider.blockSignals(True)
+            self.latency_slider.setValue(ms_val)
+            self.latency_slider.blockSignals(False)
+
+        if hasattr(self, 'latency_lbl_music'):
+            self.latency_lbl_music.setText(f"{ms_val} ms ({fps} FPS)")
+            self.latency_slider_music.blockSignals(True)
+            self.latency_slider_music.setValue(ms_val)
+            self.latency_slider_music.blockSignals(False)
 
         sec = ms_val / 1000.0
         self.screen_sync.set_interval(sec)
@@ -647,17 +770,35 @@ class WizCyberStudioQt(QMainWindow):
     def sync_brightness_from_slider(self, val: int):
         self.brightness_val = val
         self.bright_lbl_1.setText(f"{val}%")
-        self.bright_lbl_2.setText(f"{val}%")
         self.bright_slider_1.blockSignals(True)
-        self.bright_slider_2.blockSignals(True)
         self.bright_slider_1.setValue(val)
-        self.bright_slider_2.setValue(val)
         self.bright_slider_1.blockSignals(False)
-        self.bright_slider_2.blockSignals(False)
+
+        if hasattr(self, 'bright_lbl_2'):
+            self.bright_lbl_2.setText(f"{val}%")
+            self.bright_slider_2.blockSignals(True)
+            self.bright_slider_2.setValue(val)
+            self.bright_slider_2.blockSignals(False)
+            
+        if hasattr(self, 'bright_lbl_3'):
+            self.bright_lbl_3.setText(f"{val}%")
+            self.bright_slider_3.blockSignals(True)
+            self.bright_slider_3.setValue(val)
+            self.bright_slider_3.blockSignals(False)
 
         self.screen_sync.set_brightness(val)
         self.music_sync.set_brightness(val)
         self.debounce('bright', self.dispatch_brightness, val)
+
+    def on_alerts_toggle(self, checked: bool):
+        if hasattr(self, 'alerts_chk'):
+            self.alerts_chk.blockSignals(True)
+            self.alerts_chk.setChecked(checked)
+            self.alerts_chk.blockSignals(False)
+        if hasattr(self, 'alerts_chk_music'):
+            self.alerts_chk_music.blockSignals(True)
+            self.alerts_chk_music.setChecked(checked)
+            self.alerts_chk_music.blockSignals(False)
 
     def handle_gui_signal(self, action: str, data: object):
         if action == 'log':
@@ -725,8 +866,15 @@ class WizCyberStudioQt(QMainWindow):
         self.music_sync.set_preset(preset)
         self.log_status(f"Strobing Preset: {preset.upper()}")
 
+    def on_theme_select(self, theme_key: str):
+        for k, btn in self.theme_btns.items():
+            btn.setChecked(k == theme_key)
+        self.music_sync.set_theme(theme_key)
+        self.log_status(f"Color Theme: {theme_key.upper()}")
+
     def trigger_test_alert(self):
-        if not self.alerts_chk.isChecked():
+        is_enabled = self.alerts_chk.isChecked() if hasattr(self, 'alerts_chk') else True
+        if not is_enabled:
             self.log_status("Alert Overlay is disabled.")
             return
 
@@ -794,7 +942,8 @@ class WizCyberStudioQt(QMainWindow):
     def dispatch_brightness(self, value):
         self.brightness_val = value
         self.bright_lbl_1.setText(f"{value}%")
-        self.bright_lbl_2.setText(f"{value}%")
+        if hasattr(self, 'bright_lbl_2'): self.bright_lbl_2.setText(f"{value}%")
+        if hasattr(self, 'bright_lbl_3'): self.bright_lbl_3.setText(f"{value}%")
         if self.power_state:
             self.command_queue.put(('set_brightness', {'brightness': value}))
         self.update_swatch()
