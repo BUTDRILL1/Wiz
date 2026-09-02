@@ -66,27 +66,58 @@ python wiz_gui.py 192.168.1.10
 - **Notification Flash Alert Overlay** (Fast UDP flash alerts with state restoration)
 - **On/Off, Brightness, Color Temperature, & 2D HSV Spectrum Controls**
 
-## Requirements
+## Cross-Platform Setup
 
-- Python 3.6+
-- pywizlight library (`pip install pywizlight`)
-- Wiz bulb connected to your Wi-Fi network (2.4GHz recommended)
-- Laptop on the same network as the bulb
+### Windows
+```bash
+pip install PySide6 pywizlight pyaudiowpatch sounddevice mss numpy Pillow
+```
 
-## Notes
+### macOS (Apple Silicon M1/M2/M3/M4 & Intel)
+1. Install Python dependencies:
+   ```bash
+   pip install PySide6 pywizlight sounddevice mss numpy Pillow
+   ```
+2. (Optional) For automatic system audio capture with AirPods/Speakers:
+   ```bash
+   brew install --cask background-music
+   ```
+3. Grant **Screen Recording** permission to Terminal in `System Settings -> Privacy & Security`.
 
-- Make sure your laptop and bulb are on the same Wi-Fi network
-- The bulb must be powered on and connected to Wi-Fi
-- If you change your Wi-Fi network, you may need to rediscover the bulb
-- The GUI updates bulb status every 5 seconds
+## Usage
 
-## Troubleshooting
+### 1. Launch GUI Studio (WiZ CyberStudio Pro)
+Launch directly without arguments (automatically scans and connects to your bulb in ~1s):
+```bash
+python wiz_gui.py
+```
+Or specify an IP directly:
+```bash
+python wiz_gui.py 192.168.1.7
+```
 
-If the scripts can't find your bulb:
-1. Verify the bulb is powered on
-2. Confirm your laptop is on the same Wi-Fi network as the bulb
-3. Try running `discover_wiz.py` again
-4. Check your router's client list for the bulb's IP address
-5. Ensure multicast/broadcast traffic is allowed on your network
+### 2. Command Line Control
+```bash
+# Power
+python wiz_control.py 192.168.1.7 on
+python wiz_control.py 192.168.1.7 off
 
-Enjoy controlling your Wiz bulb from your laptop!
+# Brightness (0-100)
+python wiz_control.py 192.168.1.7 brightness 50
+
+# White Temperature (2200-6500K)
+python wiz_control.py 192.168.1.7 temperature 3000 80
+
+# RGB Color
+python wiz_control.py 192.168.1.7 rgb 255 100 50
+```
+
+## Features
+
+- **In-App Auto Discovery**: Fast 1-second dynamic subnet detection.
+- **Audio Soundwave & Spectrum Visualizer**: 60 FPS real-time oscilloscope wave and 3-band VU equalizer.
+- **Screen Ambilight Spatial Matching**: Low-latency perimeter edge and full-screen screen sync.
+- **Valorant Gaming Engine**: Health monitor, damage hit flash, minimap scanner, kill celebration, and spike countdown strobe.
+- **Custom Scene Presets**: Save, manage, and recall 1-click lighting scenes.
+- **System Tray Integration**: Background minimization with quick control actions.
+- **Notification Flash Overlay**: Instant UDP flash bursts with automatic state restoration.

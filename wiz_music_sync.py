@@ -12,7 +12,17 @@ import threading
 import time
 from typing import Optional, Tuple
 import numpy as np
-import pyaudiowpatch as pyaudio
+try:
+    import pyaudiowpatch as pyaudio
+    HAS_WASAPI = hasattr(pyaudio, 'paWASAPI')
+except ImportError:
+    try:
+        import pyaudio
+        HAS_WASAPI = False
+    except ImportError:
+        pyaudio = None
+        HAS_WASAPI = False
+
 import sounddevice as sd
 
 logger = logging.getLogger("WizMusicSync")
@@ -334,10 +344,12 @@ class WizMusicSync:
             self.last_sent_brightness = calc_brightness
 
     def _run_loop(self):
-        if self.source == 'system':
+        if self.source == 'system' and HAS_WASAPI:
             self._run_wasapi_loopback()
+        elif self.source == 'system':
+            self._run_sounddevice_system()
         else:
-            self._run_sounddevice_mic()
+            self._run_sounddevice_stream(device_index=None)
 
     def _run_wasapi_loopback(self):
         pa = pyaudio.PyAudio()
@@ -350,7 +362,7 @@ class WizMusicSync:
                     if default_speakers['name'] in loopback['name']:
                         default_speakers = loopback
                         break
-            
+
             channels = int(default_speakers['maxInputChannels'])
             sample_rate = int(default_speakers['defaultSampleRate'])
             stream = pa.open(
@@ -396,7 +408,6 @@ class WizMusicSync:
                     target_vol = min(1.0, rms * sens * 5.0)
                     self.current_volume = self.current_volume + config['alpha_bass'] * (target_vol - self.current_volume)
 
-                    # B0: Single per-frame color & theme processing call
                     self._process_frame(config, self.current_volume)
 
                 except Exception as e:
@@ -421,7 +432,33 @@ class WizMusicSync:
             except Exception:
                 pass
 
+    def _run_sounddevice_system(self):
+        """macOS/Linux system audio loopback capture (auto-detects Background Music or BlackHole)."""
+        target_device = None
+        try:
+            devices = sd.query_devices()
+            priority_names = ["background music", "blackhole", "soundflower", "loopback"]
+            for target_name in priority_names:
+                for idx, dev in enumerate(devices):
+                    if dev['max_input_channels'] > 0 and target_name in dev['name'].lower():
+                        target_device = idx
+                        logger.info(f"Auto-selected macOS audio loopback device: {dev['name']} (index {idx})")
+                        break
+                if target_device is not None:
+                    break
+        except Exception as e:
+            logger.debug(f"Device query notice: {e}")
+
+        if target_device is not None:
+            self._run_sounddevice_stream(device_index=target_device)
+        else:
+            logger.info("No virtual loopback device detected on macOS; streaming via default input.")
+            self._run_sounddevice_stream(device_index=None)
+
     def _run_sounddevice_mic(self):
+        self._run_sounddevice_stream(device_index=None)
+
+    def _run_sounddevice_stream(self, device_index: Optional[int] = None):
         latest_samples: Optional[np.ndarray] = None
         lock = threading.Lock()
 
@@ -438,7 +475,7 @@ class WizMusicSync:
 
         try:
             sample_rate = 44100
-            with sd.InputStream(callback=callback, channels=1, samplerate=sample_rate, blocksize=BUFFER_SIZE):
+            with sd.InputStream(device=device_index, callback=callback, channels=1, samplerate=sample_rate, blocksize=BUFFER_SIZE):
                 current_volume = 0.0
                 while self.running:
                     t_start = time.perf_counter()
@@ -477,4 +514,4 @@ class WizMusicSync:
                     sleep_time = max(0.001, interval - elapsed)
                     time.sleep(sleep_time)
         except Exception as e:
-            logger.error(f"SoundDevice Mic error: {e}")
+            logger.error(f"SoundDevice Stream error: {e}")
