@@ -1,12 +1,8 @@
-#!/usr/bin/env python3
-"""Notification alert overlay system for WiZ smart bulbs."""
-
-import asyncio
+import json
+import socket
 import threading
 import time
-from typing import Optional
-from pywizlight import wizlight, PilotBuilder
-from pywizlight.utils import percent_to_hex
+from typing import Optional, List
 
 
 class WizNotificationAlerts:
@@ -20,6 +16,9 @@ class WizNotificationAlerts:
         self.bulb_ip = bulb_ip
         self.busy = False
 
+    def set_bulb_ip(self, bulb_ip: str):
+        self.bulb_ip = bulb_ip
+
     def trigger_alert_async(self, preset: str = 'default', active_sync_objects: list = None):
         if self.busy:
             return
@@ -28,64 +27,81 @@ class WizNotificationAlerts:
         thread.start()
 
     def _run_alert(self, preset: str, active_sync_objects: list):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        bulb = wizlight(self.bulb_ip)
-
         config = self.PATTERNS.get(preset, self.PATTERNS['default'])
         flashes = config['flashes']
         interval = config['interval']
-        rgb = config['rgb']
+        r, g, b = config['rgb']
 
         for sync_obj in active_sync_objects:
             if sync_obj and hasattr(sync_obj, 'pause'):
                 sync_obj.pause()
 
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(1.5)
+
         try:
+            # 1. Capture current state via UDP query if possible
             saved_state = None
             try:
-                loop.run_until_complete(asyncio.wait_for(bulb.updateState(), timeout=2.0))
-                saved_state = bulb.state
+                query_payload = json.dumps({"method": "getPilot"}).encode('utf-8')
+                sock.sendto(query_payload, (self.bulb_ip, 38899))
+                data, _ = sock.recvfrom(2048)
+                resp = json.loads(data.decode('utf-8'))
+                saved_state = resp.get('result', {})
             except Exception:
                 pass
 
-            flash_pilot = PilotBuilder(rgb=rgb, brightness=percent_to_hex(100))
-            off_pilot = PilotBuilder(brightness=percent_to_hex(10))
+            # 2. Fast UDP Flash loop
+            flash_payload = json.dumps({
+                "method": "setPilot",
+                "params": {"r": r, "g": g, "b": b, "dimming": 100, "state": True}
+            }).encode('utf-8')
+
+            dim_payload = json.dumps({
+                "method": "setPilot",
+                "params": {"dimming": 10, "state": True}
+            }).encode('utf-8')
 
             for _ in range(flashes):
                 try:
-                    loop.run_until_complete(asyncio.wait_for(bulb.turn_on(flash_pilot), timeout=1.0))
+                    sock.sendto(flash_payload, (self.bulb_ip, 38899))
                     time.sleep(interval)
-                    loop.run_until_complete(asyncio.wait_for(bulb.turn_on(off_pilot), timeout=1.0))
+                    sock.sendto(dim_payload, (self.bulb_ip, 38899))
                     time.sleep(interval)
                 except Exception:
                     pass
 
-            if saved_state is not None:
+            # 3. Restore previous light state
+            if saved_state:
                 try:
-                    is_on = saved_state.get_state() if hasattr(saved_state, 'get_state') else bool(saved_state)
-                    if is_on:
-                        b_val = saved_state.get_brightness() if hasattr(saved_state, 'get_brightness') else 100
-                        t_val = saved_state.get_colortemp() if hasattr(saved_state, 'get_colortemp') else None
-                        rgb_val = saved_state.get_rgb() if hasattr(saved_state, 'get_rgb') else None
-                        
-                        b_hex = percent_to_hex(b_val)
-                        if rgb_val:
-                            restore_pilot = PilotBuilder(rgb=rgb_val, brightness=b_hex)
-                        elif t_val:
-                            restore_pilot = PilotBuilder(colortemp=t_val, brightness=b_hex)
-                        else:
-                            restore_pilot = PilotBuilder(brightness=b_hex)
-                            
-                        loop.run_until_complete(asyncio.wait_for(bulb.turn_on(restore_pilot), timeout=1.5))
+                    restore_params = {}
+                    if not saved_state.get('state', True):
+                        restore_params = {"state": False}
                     else:
-                        loop.run_until_complete(asyncio.wait_for(bulb.turn_off(), timeout=1.5))
+                        restore_params["state"] = True
+                        if 'dimming' in saved_state:
+                            restore_params['dimming'] = saved_state['dimming']
+                        if 'r' in saved_state and 'g' in saved_state and 'b' in saved_state:
+                            restore_params['r'] = saved_state['r']
+                            restore_params['g'] = saved_state['g']
+                            restore_params['b'] = saved_state['b']
+                        elif 'temp' in saved_state:
+                            restore_params['temp'] = saved_state['temp']
+
+                    restore_payload = json.dumps({
+                        "method": "setPilot",
+                        "params": restore_params
+                    }).encode('utf-8')
+                    sock.sendto(restore_payload, (self.bulb_ip, 38899))
                 except Exception:
                     pass
 
         finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
             for sync_obj in active_sync_objects:
                 if sync_obj and hasattr(sync_obj, 'resume'):
                     sync_obj.resume()
             self.busy = False
-            loop.close()

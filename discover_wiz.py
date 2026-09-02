@@ -13,58 +13,78 @@ from pywizlight import wizlight, discovery
 
 def get_local_broadcast_addresses():
     """
-    Dynamically detect local IPv4 broadcast addresses based on host active network interfaces,
-    along with common fallback broadcast addresses.
+    Dynamically detect local IPv4 broadcast addresses across all active network interfaces,
+    using RFC 919 standard broadcast discovery.
     """
     broadcasts = []
+    
+    # 1. Probe primary route interface
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
         local_ip = s.getsockname()[0]
         s.close()
-        
-        # Calculate standard /24 broadcast for the detected IP interface first
-        if local_ip:
+        if local_ip and not local_ip.startswith("127."):
             ip_obj = ipaddress.IPv4Interface(f"{local_ip}/255.255.255.0")
-            broadcasts.append(str(ip_obj.network.broadcast_address))
+            b_addr = str(ip_obj.network.broadcast_address)
+            if b_addr not in broadcasts:
+                broadcasts.append(b_addr)
     except Exception:
         pass
-    
-    # Standard LAN fallback broadcast addresses
-    fallback_broadcasts = [
-        "255.255.255.255",
-        "192.168.1.255",
-        "192.168.0.255",
-        "10.0.0.255",
-        "172.16.0.255"
-    ]
-    for addr in fallback_broadcasts:
-        if addr not in broadcasts:
-            broadcasts.append(addr)
+
+    # 2. Probe all local host interface IPs
+    try:
+        hostname = socket.gethostname()
+        for ip in socket.gethostbyname_ex(hostname)[2]:
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                ip_obj = ipaddress.IPv4Interface(f"{ip}/255.255.255.0")
+                b_addr = str(ip_obj.network.broadcast_address)
+                if b_addr not in broadcasts:
+                    broadcasts.append(b_addr)
+    except Exception:
+        pass
+
+    # 3. Standard universal limited broadcast (RFC 919)
+    if "255.255.255.255" not in broadcasts:
+        broadcasts.append("255.255.255.255")
         
     return broadcasts
 
 
+async def discover_bulbs_list(wait_time: float = 1.0) -> list:
+    """
+    Fast programmatic discovery helper. Returns discovered bulbs in ~1s.
+    """
+    seen_ips = set()
+    unique_bulbs = []
+    
+    broadcast_addresses = get_local_broadcast_addresses()
+    for broadcast in broadcast_addresses:
+        try:
+            found = await asyncio.wait_for(
+                discovery.discover_lights(broadcast_space=broadcast, wait_time=int(max(1, wait_time))),
+                timeout=wait_time + 0.5
+            )
+            if found:
+                for b in found:
+                    if b.ip not in seen_ips:
+                        seen_ips.add(b.ip)
+                        unique_bulbs.append(b)
+                if unique_bulbs:
+                    return unique_bulbs
+        except Exception:
+            continue
+    return unique_bulbs
+
+
 async def discover_bulbs():
     """
-    Discover all Wiz bulbs on the local network safely.
+    Discover all Wiz bulbs on the local network safely and print detailed diagnostics.
     """
     print("Discovering Wiz bulbs on your network...")
     print("Make sure your bulb is powered on and connected to Wi-Fi.\n")
     
-    bulbs = []
-    
-    # Try broadcast address scanning
-    broadcast_addresses = get_local_broadcast_addresses()
-    for broadcast in broadcast_addresses:
-        try:
-            found = await discovery.discover_lights(broadcast_space=broadcast, wait_time=3)
-            if found:
-                print(f"Found bulb(s) using broadcast address {broadcast}:")
-                bulbs = found
-                break
-        except Exception:
-            continue
+    bulbs = await discover_bulbs_list(wait_time=3)
 
     if not bulbs:
         print("No Wiz bulbs discovered on your local network.")

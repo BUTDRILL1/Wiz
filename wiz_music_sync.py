@@ -14,7 +14,6 @@ from typing import Optional, Tuple
 import numpy as np
 import pyaudiowpatch as pyaudio
 import sounddevice as sd
-from pywizlight.utils import percent_to_hex
 
 logger = logging.getLogger("WizMusicSync")
 BUFFER_SIZE = 512
@@ -93,9 +92,10 @@ class WizMusicSync:
         self.hue = 0.0
         self.brightness = 100
         self.custom_interval: Optional[float] = None
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock: Optional[socket.socket] = None
         self.last_sent_rgb: Optional[Tuple[int, int, int]] = None
         self.last_sent_brightness: Optional[int] = None
+        self.current_volume: float = 0.0
 
         # Frequency bands and per-band smoothing states (A1 & A4)
         self.bands: Tuple[float, float, float] = (0.0, 0.0, 0.0)  # (bass, mid, high)
@@ -115,10 +115,29 @@ class WizMusicSync:
         self._fire_last_reroll = 0.0
         self._fire_current_flicker = (255, 100, 0)
         self._sesh_last_beat_time = 0.0
+        self.waveform = np.zeros(64, dtype=np.float32)
+
+    def set_bulb_ip(self, bulb_ip: str):
+        self.bulb_ip = bulb_ip
+
+    def get_telemetry(self) -> dict:
+        return {
+            'running': self.running and not self.paused,
+            'bands': self.bands,
+            'smooth': (self.bass_smooth, self.mid_smooth, self.high_smooth),
+            'is_beat': self.is_beat,
+            'volume': self.current_volume,
+            'waveform': self.waveform.tolist() if isinstance(self.waveform, np.ndarray) else list(self.waveform),
+            'theme': self.theme,
+            'source': self.source,
+            'rgb': self.last_sent_rgb or (120, 20, 240)
+        }
 
     def start(self):
         if self.running:
             return
+        if self.sock is None:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.running = True
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
@@ -127,6 +146,12 @@ class WizMusicSync:
         self.running = False
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=1.0)
+        if self.sock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
 
     def pause(self):
         self.paused = True
@@ -316,6 +341,7 @@ class WizMusicSync:
 
     def _run_wasapi_loopback(self):
         pa = pyaudio.PyAudio()
+        stream = None
         try:
             wasapi_info = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
             default_speakers = pa.get_device_info_by_index(wasapi_info['defaultOutputDevice'])
@@ -336,7 +362,7 @@ class WizMusicSync:
                 frames_per_buffer=BUFFER_SIZE
             )
 
-            current_volume = 0.0
+            self.current_volume = 0.0
 
             while self.running:
                 t_start = time.perf_counter()
@@ -355,6 +381,9 @@ class WizMusicSync:
 
                     rms = float(np.sqrt(np.mean(samples ** 2)))
 
+                    stride = max(1, len(samples) // 64)
+                    self.waveform = samples[::stride][:64]
+
                     bass, mid, high = self._compute_bands(samples, sample_rate)
                     self.bands = (bass, mid, high)
 
@@ -365,10 +394,10 @@ class WizMusicSync:
                     self.is_beat = self._detect_beat(bass, rms)
 
                     target_vol = min(1.0, rms * sens * 5.0)
-                    current_volume = current_volume + config['alpha_bass'] * (target_vol - current_volume)
+                    self.current_volume = self.current_volume + config['alpha_bass'] * (target_vol - self.current_volume)
 
                     # B0: Single per-frame color & theme processing call
-                    self._process_frame(config, current_volume)
+                    self._process_frame(config, self.current_volume)
 
                 except Exception as e:
                     logger.warning(f"WASAPI loopback frame error: {e}")
@@ -378,12 +407,19 @@ class WizMusicSync:
                 sleep_time = max(0.001, interval - elapsed)
                 time.sleep(sleep_time)
 
-            stream.stop_stream()
-            stream.close()
         except Exception as e:
             logger.error(f"WASAPI loopback error: {e}")
         finally:
-            pa.terminate()
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            try:
+                pa.terminate()
+            except Exception:
+                pass
 
     def _run_sounddevice_mic(self):
         latest_samples: Optional[np.ndarray] = None
@@ -419,6 +455,9 @@ class WizMusicSync:
                     if samples is not None and len(samples) > 0:
                         rms = float(np.sqrt(np.mean(samples ** 2)))
                         
+                        stride = max(1, len(samples) // 64)
+                        self.waveform = samples[::stride][:64]
+
                         bass, mid, high = self._compute_bands(samples, sample_rate)
                         self.bands = (bass, mid, high)
 

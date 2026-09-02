@@ -33,11 +33,24 @@ class WizScreenSync:
         self.brightness = 100
         self.custom_interval: Optional[float] = None
         self.capture_region = 'full_screen'
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock: Optional[socket.socket] = None
+
+    def set_bulb_ip(self, bulb_ip: str):
+        self.bulb_ip = bulb_ip
+
+    def get_telemetry(self) -> dict:
+        return {
+            'running': self.running and not self.paused,
+            'rgb': self.current_rgb or (30, 30, 45),
+            'brightness': self.brightness,
+            'region': self.capture_region
+        }
 
     def start(self):
         if self.running:
             return
+        if self.sock is None:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.running = True
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
@@ -46,6 +59,12 @@ class WizScreenSync:
         self.running = False
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=1.0)
+        if self.sock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
 
     def pause(self):
         self.paused = True

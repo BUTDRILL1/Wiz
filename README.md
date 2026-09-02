@@ -46,22 +46,25 @@ python wiz_control.py 192.168.1.10 rgb 255 100 50
 python wiz_control.py 192.168.1.10 state
 ```
 
-### 3. Graphical User Interface
-For visual control, use the GUI:
+### 3. Graphical User Interface (WiZ CyberStudio Pro)
+Launch directly without arguments (it will automatically scan your network for WiZ bulbs):
+```bash
+python wiz_gui.py
+```
+Or specify an IP directly:
 ```bash
 python wiz_gui.py 192.168.1.10
 ```
-This provides sliders for brightness and color temperature, RGB controls, power buttons, and preset colors.
 
 ## Features
 
-- **On/Off Control**
-- **Brightness Adjustment** (0-100%)
-- **Color Temperature** (2200-6500K)
-- **RGB Color Control** (Full color spectrum)
-- **Preset Colors** (Warm, Cool, Red, Green, Blue, White)
-- **Real-time Status Updates** (in GUI)
-- **Network Discovery** to find your bulb
+- **In-App Auto Discovery & Device Switcher** (Scan & switch bulbs seamlessly)
+- **Live Audio VU Equalizer & Beat Strobe** (WASAPI loopback & microphone reactive sync)
+- **Screen Ambilight Spatial Matching** (Perimeter edge & full-screen screen sync)
+- **Custom Scene Presets** (Save & apply custom lighting profiles)
+- **System Tray Integration** (Run in background with quick actions)
+- **Notification Flash Alert Overlay** (Fast UDP flash alerts with state restoration)
+- **On/Off, Brightness, Color Temperature, & 2D HSV Spectrum Controls**
 
 ## Requirements
 
