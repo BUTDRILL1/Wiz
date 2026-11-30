@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-WiZ CyberStudio Pro - Hardware-Accelerated PySide6 Qt6 Control Hub.
-Production-grade desktop suite featuring in-app auto-discovery, live audio VU visualizers,
-screen ambilight preview, custom scene presets, and system tray integration.
+WiZ Studio - Sleek Dark-Glass PySide6 Control Hub.
+Features multi-interface auto-discovery, beat-predictive strobe & audio visualizer,
+bezel-weighted screen ambilight, Valorant HUD sync, LED color calibration, and system tray.
 """
 
 import asyncio
@@ -11,42 +11,43 @@ import ipaddress
 import math
 import queue
 import sys
-from typing import Optional, Tuple, List, Dict
+import time
+from typing import Optional, Tuple
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QPoint, QRect, QSize
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QRect, QRectF
 from PySide6.QtGui import (
-    QColor, QImage, QPixmap, QPainter, QPen, QBrush, QFont,
-    QLinearGradient, QRadialGradient, QIcon, QAction, QPainterPath
+    QColor, QImage, QPixmap, QPainter, QPen, QFont,
+    QLinearGradient, QIcon, QAction, QPainterPath
 )
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QSlider, QFrame, QTabWidget, QCheckBox,
-    QRadioButton, QButtonGroup, QTextEdit, QColorDialog, QMessageBox,
-    QComboBox, QSystemTrayIcon, QMenu, QInputDialog
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QLabel, QPushButton, QSlider, QFrame, QStackedWidget, QCheckBox,
+    QButtonGroup, QTextEdit, QColorDialog, QComboBox, QSystemTrayIcon,
+    QMenu, QInputDialog, QSizePolicy
 )
 
-from PIL import Image
 from pywizlight import wizlight, PilotBuilder
 from pywizlight.utils import percent_to_hex
 
 from discover_wiz import discover_bulbs_list
+from wiz_app_shortcut import ensure_desktop_integration
 from wiz_color import color_corrector
 from wiz_screen_sync import WizScreenSync
 from wiz_music_sync import WizMusicSync
 from wiz_alerts import WizNotificationAlerts
 from wiz_valorant import WizValorantEngine
 
+UI_FONT = "Inter Variable"
+MONO_FONT = "JetBrains Mono"
+
 
 def kelvin_to_rgb(kelvin: int) -> Tuple[int, int, int]:
-    """Convert white temperature Kelvin (2200-6500) to RGB tuple."""
+    """Convert white temperature Kelvin (2200-6500) to approximate sRGB tuple."""
     temp = kelvin / 100.0
     if temp <= 66:
         r = 255
         g = max(0, min(255, int(99.4708025861 * math.log(temp) - 161.1195681661)))
-        if temp <= 19:
-            b = 0
-        else:
-            b = max(0, min(255, int(138.5177312231 * math.log(temp - 10) - 305.0447927307)))
+        b = 0 if temp <= 19 else max(0, min(255, int(138.5177312231 * math.log(temp - 10) - 305.0447927307)))
     else:
         r = max(0, min(255, int(329.698727446 * ((temp - 60) ** -0.1332047592))))
         g = max(0, min(255, int(288.1221695283 * ((temp - 60) ** -0.0755148492))))
@@ -54,21 +55,24 @@ def kelvin_to_rgb(kelvin: int) -> Tuple[int, int, int]:
     return (r, g, b)
 
 
-def generate_spectrum_image(width: int, height: int) -> Image.Image:
-    """Generate 2D HSV spectrum buffer."""
-    img = Image.new("RGB", (width, height))
-    pixels = img.load()
-    for x in range(width):
-        hue = x / float(width)
-        for y in range(height):
-            sat = 1.0 - (y / float(height))
+def generate_spectrum_image(width: int, height: int) -> QImage:
+    """Generate 2D HSV spectrum QImage without Pillow."""
+    buf = bytearray(width * height * 3)
+    idx = 0
+    for y in range(height):
+        sat = 1.0 - (y / float(height))
+        for x in range(width):
+            hue = x / float(width)
             r, g, b = colorsys.hsv_to_rgb(hue, sat, 1.0)
-            pixels[x, y] = (int(r * 255), int(g * 255), int(b * 255))
-    return img
+            buf[idx] = int(r * 255)
+            buf[idx + 1] = int(g * 255)
+            buf[idx + 2] = int(b * 255)
+            idx += 3
+    return QImage(bytes(buf), width, height, width * 3, QImage.Format_RGB888).copy()
 
 
 class DiscoveryWorker(QThread):
-    """Background thread to perform UDP broadcast discovery without blocking the GUI."""
+    """Background thread for UDP broadcast discovery."""
     bulbs_discovered = Signal(list)
 
     def run(self):
@@ -104,7 +108,6 @@ class QtNetworkWorker(QThread):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.bulb = wizlight(self.bulb_ip)
-        
         self.loop.run_until_complete(self._execute_get_state())
 
         while self.running:
@@ -112,7 +115,6 @@ class QtNetworkWorker(QThread):
                 task = self.command_queue.get(timeout=0.2)
                 if task is None:
                     break
-                
                 cmd_type, kwargs = task
                 self.loop.run_until_complete(self._process_command(cmd_type, kwargs))
                 self.command_queue.task_done()
@@ -141,281 +143,244 @@ class QtNetworkWorker(QThread):
                 b_hex = percent_to_hex(brightness)
                 colortemp = kwargs.get('colortemp')
                 rgb = kwargs.get('rgb')
-                
                 if rgb:
                     pilot = self._build_rgb_pilot(rgb, b_hex)
                 elif colortemp:
                     pilot = PilotBuilder(colortemp=colortemp, brightness=b_hex)
                 else:
                     pilot = PilotBuilder(brightness=b_hex)
-                    
-                await asyncio.wait_for(self.bulb.turn_on(pilot), timeout=3.0)
-                self.gui_signal.emit('log', f"Bulb ON ({cmd_type})")
-                await self._execute_get_state()
+                await asyncio.wait_for(self.bulb.turn_on(pilot), timeout=1.5)
+                self.gui_signal.emit('status_bar', f"ONLINE · {self.bulb_ip}")
+                self.gui_signal.emit('log', f"Bulb ON ({self.bulb_ip})")
 
             elif cmd_type == 'turn_off':
-                await asyncio.wait_for(self.bulb.turn_off(), timeout=3.0)
-                self.gui_signal.emit('log', "Bulb OFF")
-                await self._execute_get_state()
+                await asyncio.wait_for(self.bulb.turn_off(), timeout=1.5)
+                self.gui_signal.emit('status_bar', f"ONLINE · {self.bulb_ip}")
+                self.gui_signal.emit('log', f"Bulb OFF ({self.bulb_ip})")
 
             elif cmd_type == 'set_brightness':
                 val = kwargs.get('brightness', 100)
                 b_hex = percent_to_hex(val)
-                await asyncio.wait_for(self.bulb.turn_on(PilotBuilder(brightness=b_hex)), timeout=3.0)
-                self.gui_signal.emit('log', f"Brightness set to {val}%")
-                await self._execute_get_state()
+                await asyncio.wait_for(self.bulb.turn_on(PilotBuilder(brightness=b_hex)), timeout=1.5)
+                self.gui_signal.emit('status_bar', f"ONLINE · {self.bulb_ip}")
+                self.gui_signal.emit('log', f"Brightness -> {val}%")
 
             elif cmd_type == 'set_colortemp':
                 temp = kwargs.get('colortemp', 4000)
                 bright = kwargs.get('brightness', 100)
                 b_hex = percent_to_hex(bright)
-                await asyncio.wait_for(self.bulb.turn_on(PilotBuilder(colortemp=temp, brightness=b_hex)), timeout=3.0)
-                self.gui_signal.emit('log', f"Color Temp set to {temp}K")
-                await self._execute_get_state()
+                await asyncio.wait_for(self.bulb.turn_on(PilotBuilder(colortemp=temp, brightness=b_hex)), timeout=1.5)
+                self.gui_signal.emit('status_bar', f"ONLINE · {self.bulb_ip}")
+                self.gui_signal.emit('log', f"Color Temp -> {temp}K")
 
             elif cmd_type == 'set_rgb':
                 rgb = kwargs.get('rgb', (255, 255, 255))
                 bright = kwargs.get('brightness', 100)
                 b_hex = percent_to_hex(bright)
-                await asyncio.wait_for(self.bulb.turn_on(self._build_rgb_pilot(rgb, b_hex)), timeout=3.0)
-                self.gui_signal.emit('log', f"RGB Color set to {rgb}")
-                await self._execute_get_state()
+                await asyncio.wait_for(self.bulb.turn_on(self._build_rgb_pilot(rgb, b_hex)), timeout=1.5)
+                self.gui_signal.emit('status_bar', f"ONLINE · {self.bulb_ip}")
+                self.gui_signal.emit('log', f"RGB -> {rgb}")
 
             elif cmd_type == 'get_state':
                 await self._execute_get_state()
 
         except asyncio.TimeoutError:
-            self.gui_signal.emit('status_bar', f"ONLINE | {self.bulb_ip}")
-            self.gui_signal.emit('log', "Notice: WiZ UDP packet acknowledge delay.")
-        except Exception as exc:
-            err_str = str(exc)
-            if "Task" in err_str or "coro" in err_str:
+            self.gui_signal.emit('status_bar', f"TIMEOUT · {self.bulb_ip}")
+            self.gui_signal.emit('log', f"Timeout reaching {self.bulb_ip}")
+        except Exception as e:
+            err_str = str(e)
+            if "broadcast" in err_str.lower() or "cancel" in err_str.lower():
                 err_str = "UDP latency jitter"
-            self.gui_signal.emit('status_bar', f"ONLINE | {self.bulb_ip}")
-            self.gui_signal.emit('log', f"Command Notice: {err_str}")
+            self.gui_signal.emit('log', f"Notice: {err_str}")
 
     async def _execute_get_state(self):
         try:
-            await asyncio.wait_for(self.bulb.updateState(), timeout=3.0)
+            await asyncio.wait_for(self.bulb.updateState(), timeout=1.5)
             state = self.bulb.state
             if state is not None:
                 is_on = state.get_state() if hasattr(state, 'get_state') else bool(state)
-                brightness = state.get_brightness() if hasattr(state, 'get_brightness') else getattr(state, 'brightness', None)
+                pilot_res = getattr(state, 'pilotResult', None) or {}
+                if 'dimming' in pilot_res and pilot_res['dimming'] is not None:
+                    brightness = max(0, min(100, int(pilot_res['dimming'])))
+                else:
+                    raw_b = state.get_brightness() if hasattr(state, 'get_brightness') else None
+                    brightness = max(0, min(100, round(raw_b * 100 / 255))) if raw_b is not None else None
                 color_temp = state.get_colortemp() if hasattr(state, 'get_colortemp') else getattr(state, 'color_temp', None)
                 rgb = state.get_rgb() if hasattr(state, 'get_rgb') else getattr(state, 'rgb', None)
-                
-                payload = {
+                self.gui_signal.emit('state_update', {
                     'state': is_on,
                     'brightness': brightness,
                     'color_temp': color_temp,
                     'rgb': rgb
-                }
-                self.gui_signal.emit('state_update', payload)
-                self.gui_signal.emit('status_bar', f"ONLINE | {self.bulb_ip}")
-            else:
-                self.gui_signal.emit('status_bar', f"ONLINE | {self.bulb_ip}")
-        except asyncio.TimeoutError:
-            self.gui_signal.emit('status_bar', f"ONLINE | {self.bulb_ip}")
+                })
+            self.gui_signal.emit('status_bar', f"ONLINE · {self.bulb_ip}")
         except Exception:
-            self.gui_signal.emit('status_bar', f"ONLINE | {self.bulb_ip}")
+            self.gui_signal.emit('status_bar', f"OFFLINE · {self.bulb_ip}")
 
 
 class AudioVisualizerWidget(QWidget):
-    """Real-time 60 FPS animated audio oscilloscope soundwave and equalizer monitor."""
+    """Real-time oscilloscope waveform and 3-band spectrum monitor."""
+
     def __init__(self, music_sync: WizMusicSync, parent=None):
         super().__init__(parent)
         self.music_sync = music_sync
-        self.setFixedHeight(140)
+        self.setFixedHeight(124)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
-        self.timer.start(33)  # ~30 FPS refresh
+        self.timer.start(33)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        # Background card
         w, h = self.width(), self.height()
-        painter.setBrush(QColor("#11111b"))
-        painter.setPen(QPen(QColor("#2a2a3e"), 1))
-        painter.drawRoundedRect(0, 0, w, h, 8, 8)
+        painter.setBrush(QColor("#141416"))
+        painter.setPen(QPen(QColor(255, 255, 255, 18), 1))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 12, 12)
 
         telemetry = self.music_sync.get_telemetry()
-        is_active = telemetry['running']
-
-        if not is_active:
-            painter.setPen(QColor("#6c7086"))
-            painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
-            painter.drawText(self.rect(), Qt.AlignCenter, "🎵 Enable Music Beat Sync to view Live Audio Soundwave & Spectrum")
+        if not telemetry['running']:
+            painter.setPen(QColor("#8e8e93"))
+            painter.setFont(QFont(UI_FONT, 10))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Enable Music Sync to view live waveform & spectrum")
             return
 
         bass, mid, high = telemetry['smooth']
         is_beat = telemetry['is_beat']
         theme_name = telemetry['theme'].upper()
-        current_rgb = telemetry['rgb']
+        r, g, b = telemetry['rgb']
         waveform = telemetry.get('waveform', [])
 
-        wave_w = w - 170
-        wave_h = 55
-        wave_y_center = 34
+        wave_w = max(80, w - 150)
+        wave_h = 46
+        wave_cy = 32
 
-        # 1. Neon Oscilloscope Soundwave Curve
         if waveform and len(waveform) > 1:
-            pts_count = len(waveform)
-            dx = wave_w / float(pts_count - 1)
-
+            dx = wave_w / float(len(waveform) - 1)
             path = QPainterPath()
-            first_y = wave_y_center - (waveform[0] * (wave_h / 2.0) * 1.8)
-            path.moveTo(14, max(8, min(wave_y_center + wave_h // 2, first_y)))
+            y0 = max(8.0, min(wave_cy + wave_h / 2.0, wave_cy - waveform[0] * (wave_h / 2.0) * 1.8))
+            path.moveTo(16.0, y0)
+            for i in range(1, len(waveform)):
+                px = 16.0 + i * dx
+                py = max(8.0, min(wave_cy + wave_h / 2.0, wave_cy - waveform[i] * (wave_h / 2.0) * 1.8))
+                path.lineTo(px, py)
 
-            for i in range(1, pts_count):
-                px = 14 + i * dx
-                raw_val = waveform[i]
-                py = wave_y_center - (raw_val * (wave_h / 2.0) * 1.8)
-                clamped_py = max(8, min(wave_y_center + wave_h // 2, py))
-                path.lineTo(px, clamped_py)
-
-            # Soft glow stroke
-            r, g, b = current_rgb
-            glow_pen = QPen(QColor(r, g, b, 60), 4)
-            painter.setPen(glow_pen)
             painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(r, g, b, 55), 4))
+            painter.drawPath(path)
+            painter.setPen(QPen(QColor(max(60, r), max(60, g), max(60, b), 235), 1.8))
             painter.drawPath(path)
 
-            # Sharp foreground wave
-            wave_pen = QPen(QColor(r, g, b, 230), 2)
-            painter.setPen(wave_pen)
-            painter.drawPath(path)
-
-        # 2. 3-Band Equalizer Frequency Bars (Lower Deck)
-        bar_width = (wave_w - 24) / 3.0
-        start_x = 14
-        lower_deck_y = h - 22
-
+        bar_w = (wave_w - 20) / 3.0
+        by = h - 24
         bands_data = [
-            ("BASS", bass, QColor("#f38ba8"), QColor("#ff007f")),
-            ("MID", mid, QColor("#89b4fa"), QColor("#00e5ff")),
-            ("HIGH", high, QColor("#a6e3a1"), QColor("#55ff99")),
+            ("BASS", bass, QColor("#ff453a"), QColor("#ff375f")),
+            ("MID", mid, QColor("#0a84ff"), QColor("#5e5ce6")),
+            ("HIGH", high, QColor("#30d158"), QColor("#64d2ff")),
         ]
-
-        for i, (label, val, c_top, c_bot) in enumerate(bands_data):
-            bx = start_x + i * (bar_width + 12)
-            bar_height = max(3.0, min(36.0, val * 36.0 * 1.5))
-            by = lower_deck_y - 12
-
-            # Groove
-            painter.setBrush(QColor("#181825"))
+        for i, (lbl, val, c_top, c_bot) in enumerate(bands_data):
+            bx = 16.0 + i * (bar_w + 10.0)
+            bh = max(3.0, min(30.0, val * 45.0))
+            painter.setBrush(QColor("#242426"))
             painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(bx, by - 36, bar_width, 36, 3, 3)
+            painter.drawRoundedRect(QRectF(bx, by - 30.0, bar_w, 30.0), 4, 4)
 
-            # Gradient bar
-            grad = QLinearGradient(bx, by - bar_height, bx, by)
+            grad = QLinearGradient(bx, by - bh, bx, by)
             grad.setColorAt(0.0, c_top)
             grad.setColorAt(1.0, c_bot)
             painter.setBrush(grad)
-            painter.drawRoundedRect(bx, by - bar_height, bar_width, bar_height, 3, 3)
+            painter.drawRoundedRect(QRectF(bx, by - bh, bar_w, bh), 4, 4)
 
-            # Label
-            painter.setPen(QColor("#a6adc8"))
-            painter.setFont(QFont("Segoe UI", 7, QFont.Bold))
-            painter.drawText(QRect(int(bx), h - 18, int(bar_width), 14), Qt.AlignCenter, label)
+            painter.setPen(QColor("#8e8e93"))
+            painter.setFont(QFont(UI_FONT, 8, QFont.DemiBold))
+            painter.drawText(QRect(int(bx), h - 19, int(bar_w), 14), Qt.AlignCenter, lbl)
 
-        # 3. Beat Pulse / Strobe Circle Indicator
-        beat_x = w - 85
+        beat_x = w - 68
         beat_y = h // 2 - 8
-
         if is_beat:
-            painter.setBrush(QColor("#f38ba8"))
-            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.setBrush(QColor(r, g, b, 70))
+            painter.setPen(Qt.NoPen)
             painter.drawEllipse(beat_x - 24, beat_y - 24, 48, 48)
-            painter.setPen(QColor("#11111b"))
-            painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
-            painter.drawText(QRect(beat_x - 30, beat_y - 10, 60, 20), Qt.AlignCenter, "BEAT!")
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawEllipse(beat_x - 16, beat_y - 16, 32, 32)
         else:
-            r, g, b = current_rgb
             painter.setBrush(QColor(r, g, b))
-            painter.setPen(QPen(QColor("#313244"), 1))
-            painter.drawEllipse(beat_x - 18, beat_y - 18, 36, 36)
+            painter.setPen(QPen(QColor(255, 255, 255, 35), 1))
+            painter.drawEllipse(beat_x - 15, beat_y - 15, 30, 30)
 
-        painter.setPen(QColor("#cdd6f4"))
-        painter.setFont(QFont("Segoe UI", 8))
-        painter.drawText(QRect(w - 150, h - 22, 140, 16), Qt.AlignCenter, f"THEME: {theme_name}")
+        painter.setPen(QColor("#8e8e93"))
+        painter.setFont(QFont(UI_FONT, 8, QFont.DemiBold))
+        painter.drawText(QRect(w - 132, h - 21, 128, 15), Qt.AlignCenter, theme_name)
 
 
 class ScreenPreviewWidget(QWidget):
-    """Real-time ambient color and spatial edge preview canvas."""
+    """Real-time ambient color and spatial edge preview."""
+
     def __init__(self, screen_sync: WizScreenSync, parent=None):
         super().__init__(parent)
         self.screen_sync = screen_sync
-        self.setFixedHeight(100)
+        self.setFixedHeight(84)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
-        self.timer.start(50)  # 20 FPS refresh
+        self.timer.start(50)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
         w, h = self.width(), self.height()
-        painter.setBrush(QColor("#11111b"))
-        painter.setPen(QPen(QColor("#2a2a3e"), 1))
-        painter.drawRoundedRect(0, 0, w, h, 8, 8)
+        painter.setBrush(QColor("#141416"))
+        painter.setPen(QPen(QColor(255, 255, 255, 18), 1))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 12, 12)
 
         telemetry = self.screen_sync.get_telemetry()
-        is_active = telemetry['running']
-
-        if not is_active:
-            painter.setPen(QColor("#6c7086"))
-            painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
-            painter.drawText(self.rect(), Qt.AlignCenter, "🖥️ Enable Screen Match to view Live Edge Ambilight")
+        if not telemetry['running']:
+            painter.setPen(QColor("#8e8e93"))
+            painter.setFont(QFont(UI_FONT, 10))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Enable Screen Match to preview ambient color")
             return
 
         r, g, b = telemetry['rgb']
         region = telemetry['region'].replace('_', ' ').upper()
-
-        # Ambient Glow Box
-        glow_w = 90
-        glow_h = 60
-        gx = 20
-        gy = (h - glow_h) // 2
+        gy = (h - 48) // 2
 
         painter.setBrush(QColor(r, g, b))
-        painter.setPen(QPen(QColor("#ffffff"), 1))
-        painter.drawRoundedRect(gx, gy, glow_w, glow_h, 6, 6)
+        painter.setPen(QPen(QColor(255, 255, 255, 45), 1))
+        painter.drawRoundedRect(QRectF(18, gy, 72, 48), 10, 10)
 
-        # Hex code and diagnostics
-        painter.setPen(QColor("#cdd6f4"))
-        painter.setFont(QFont("Consolas", 11, QFont.Bold))
-        painter.drawText(130, gy + 22, f"RGB: ({r}, {g}, {b})")
-        painter.setFont(QFont("Segoe UI", 9))
-        painter.setPen(QColor("#89b4fa"))
-        painter.drawText(130, gy + 42, f"Active Edge Zone: {region}")
+        painter.setPen(QColor("#f5f5f7"))
+        painter.setFont(QFont(MONO_FONT, 11, QFont.DemiBold))
+        painter.drawText(106, gy + 20, f"#{r:02X}{g:02X}{b:02X}  ({r}, {g}, {b})")
+        painter.setPen(QColor("#8e8e93"))
+        painter.setFont(QFont(UI_FONT, 9))
+        painter.drawText(106, gy + 39, f"Zone: {region}")
+
+
 class ValorantStatusWidget(QWidget):
-    """Real-time Valorant telemetry, game state visualizer, and HUD pulse indicator."""
+    """Real-time Valorant telemetry & HUD pulse monitor."""
+
     def __init__(self, valo_engine: WizValorantEngine, parent=None):
         super().__init__(parent)
         self.valo_engine = valo_engine
-        self.setFixedHeight(110)
+        self.setFixedHeight(88)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
-        self.timer.start(33)  # ~30 FPS refresh
+        self.timer.start(33)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
         w, h = self.width(), self.height()
-        painter.setBrush(QColor("#11111b"))
-        painter.setPen(QPen(QColor("#2a2a3e"), 1))
-        painter.drawRoundedRect(0, 0, w, h, 8, 8)
+        painter.setBrush(QColor("#141416"))
+        painter.setPen(QPen(QColor(255, 255, 255, 18), 1))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 12, 12)
 
         telemetry = self.valo_engine.get_telemetry()
-        is_active = telemetry['running']
-
-        if not is_active:
-            painter.setPen(QColor("#6c7086"))
-            painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
-            painter.drawText(self.rect(), Qt.AlignCenter, "Enable Valorant Engine to view Live Game Telemetry")
+        if not telemetry['running']:
+            painter.setPen(QColor("#8e8e93"))
+            painter.setFont(QFont(UI_FONT, 10))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Enable Valorant Engine to monitor live HUD telemetry")
             return
 
         r, g, b = telemetry['rgb']
@@ -425,64 +390,62 @@ class ValorantStatusWidget(QWidget):
         spike_rem = telemetry['spike_remaining']
 
         status_colors = {
-            "IDLE": QColor("#89b4fa"),
-            "DAMAGE": QColor("#f38ba8"),
-            "LOW HP": QColor("#ff5555"),
-            "KILL": QColor("#f9e2af"),
-            "SPIKE": QColor("#fab387"),
-            "PING": QColor("#f9e2af")
+            "IDLE": QColor("#0a84ff"),
+            "DAMAGE": QColor("#ff453a"),
+            "LOW HP": QColor("#ff453a"),
+            "KILL": QColor("#ff9f0a"),
+            "SPIKE": QColor("#ff9f0a"),
+            "PING": QColor("#64d2ff"),
         }
-        badge_col = status_colors.get(status, QColor("#cdd6f4"))
-
-        # Color Indicator Swatch
-        sw_w = 64
-        sw_h = 64
-        sx = 18
-        sy = (h - sw_h) // 2
+        sy = (h - 52) // 2
         painter.setBrush(QColor(r, g, b))
-        painter.setPen(QPen(QColor("#ffffff"), 1))
-        painter.drawRoundedRect(sx, sy, sw_w, sw_h, 8, 8)
+        painter.setPen(QPen(QColor(255, 255, 255, 45), 1))
+        painter.drawRoundedRect(QRectF(18, sy, 52, 52), 10, 10)
 
-        # Telemetry Labels
-        tx = 98
-        painter.setPen(badge_col)
-        painter.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        painter.drawText(tx, sy + 18, f"STATE: {status}")
+        painter.setPen(status_colors.get(status, QColor("#f5f5f7")))
+        painter.setFont(QFont(UI_FONT, 11, QFont.Bold))
+        painter.drawText(84, sy + 18, status)
 
-        painter.setFont(QFont("Segoe UI", 9))
-        painter.setPen(QColor("#cdd6f4"))
-        painter.drawText(tx, sy + 38, f"Agent: {agent}  |  Engine: {fps} FPS")
-
-        if spike_rem is not None:
-            painter.setPen(QColor("#f38ba8"))
-            painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
-            painter.drawText(tx, sy + 58, f"SPIKE COUNTDOWN: {spike_rem}s")
-        else:
-            painter.setPen(QColor("#a6e3a1"))
-            painter.drawText(tx, sy + 58, "Ultra-Low Latency UDP Stream Active")
+        painter.setPen(QColor("#8e8e93"))
+        painter.setFont(QFont(UI_FONT, 9))
+        sub = f"Spike: {spike_rem}s" if spike_rem is not None else "Live UDP telemetry active"
+        painter.drawText(84, sy + 36, f"{agent} · {fps} FPS · {sub}")
 
 
-class SpectrumWidget(QLabel):
-    """2D HSV Interactive Spectrum Picker."""
+class SpectrumWidget(QWidget):
+    """Responsive rounded 2D HSV interactive spectrum picker."""
     colorPicked = Signal(int, int, int)
 
-    def __init__(self, width=500, height=75, parent=None):
+    def __init__(self, width=520, height=84, parent=None):
         super().__init__(parent)
-        self.setFixedSize(width, height)
+        self.setMinimumHeight(height)
+        self.setFixedHeight(height)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setCursor(Qt.CrossCursor)
-        self.selector_pos = (width // 2, height // 2)
-        
-        img = generate_spectrum_image(width, height)
-        qimg = QImage(img.tobytes(), width, height, QImage.Format_RGB888)
-        self.pixmap_bg = QPixmap.fromImage(qimg)
+        self.norm_pos = (0.5, 0.5)
+        self.pixmap_bg = QPixmap.fromImage(generate_spectrum_image(width, height))
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.drawPixmap(0, 0, self.pixmap_bg)
-        if self.selector_pos:
-            x, y = self.selector_pos
-            painter.setPen(QPen(QColor("#ffffff"), 2))
-            painter.drawEllipse(x - 6, y - 6, 12, 12)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0, 0, w, h), 10, 10)
+        painter.setClipPath(clip)
+        painter.drawPixmap(self.rect(), self.pixmap_bg)
+        painter.setClipping(False)
+
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 1))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10, 10)
+
+        x = int(self.norm_pos[0] * (w - 1))
+        y = int(self.norm_pos[1] * (h - 1))
+        painter.setPen(QPen(QColor(0, 0, 0, 140), 3))
+        painter.drawEllipse(x - 7, y - 7, 14, 14)
+        painter.setPen(QPen(QColor("#ffffff"), 2))
+        painter.drawEllipse(x - 7, y - 7, 14, 14)
 
     def mousePressEvent(self, event):
         self._handle_mouse(event)
@@ -492,19 +455,19 @@ class SpectrumWidget(QLabel):
 
     def _handle_mouse(self, event):
         pos = event.position().toPoint()
-        x = max(0, min(self.width() - 1, pos.x()))
-        y = max(0, min(self.height() - 1, pos.y()))
-        self.selector_pos = (x, y)
+        w = max(2, self.width())
+        h = max(2, self.height())
+        nx = max(0.0, min(1.0, pos.x() / float(w - 1)))
+        ny = max(0.0, min(1.0, pos.y() / float(h - 1)))
+        self.norm_pos = (nx, ny)
         self.update()
 
-        hue = x / float(self.width())
-        sat = 1.0 - (y / float(self.height()))
-        r, g, b = colorsys.hsv_to_rgb(hue, sat, 1.0)
+        r, g, b = colorsys.hsv_to_rgb(nx, 1.0 - ny, 1.0)
         self.colorPicked.emit(int(r * 255), int(g * 255), int(b * 255))
 
 
 class WizCyberStudioQt(QMainWindow):
-    """Main Production GUI Hub for WiZ Smart Bulbs."""
+    """Main macOS / Isle Dark-Glass GUI Hub for WiZ Smart Bulbs."""
 
     def __init__(self, bulb_ip: Optional[str] = None):
         super().__init__()
@@ -516,9 +479,9 @@ class WizCyberStudioQt(QMainWindow):
         self.alerts = WizNotificationAlerts(self.bulb_ip)
         self.valorant_engine = WizValorantEngine(self.bulb_ip, agent="Sage", preset="competitive")
 
-        self.setWindowTitle(f"WiZ CyberStudio Hub - {self.bulb_ip}")
-        self.resize(620, 890)
-        self.setMinimumSize(560, 780)
+        self.setWindowTitle(f"WiZ Studio — {self.bulb_ip}")
+        self.resize(820, 620)
+        self.setMinimumSize(740, 560)
 
         self.power_state = True
         self.brightness_val = 100
@@ -527,212 +490,322 @@ class WizCyberStudioQt(QMainWindow):
         self.rgb_val = (255, 255, 255)
         self.mode_is_rgb = False
         self.debounce_timers = {}
+        self._ignore_polls_until = 0.0
 
-        # Custom Saved Scenes
         self.custom_scenes = {
-            "🎮 Cyber Neon": ("rgb", (255, 0, 128), 100),
-            "🎬 Cinema Warm": ("temp", 2400, 40),
-            "☕ Focus Day": ("temp", 5000, 95),
-            "🌙 Midnight": ("temp", 2200, 15),
-            "🌌 Deep Violet": ("rgb", (130, 0, 255), 85)
+            "Neon": ("rgb", (255, 0, 128), 100),
+            "Cinema": ("temp", 2400, 40),
+            "Daylight": ("temp", 5000, 95),
+            "Night": ("temp", 2200, 15),
+            "Violet": ("rgb", (130, 0, 255), 85),
         }
 
         self.setup_stylesheet()
         self.setup_ui()
         self.setup_tray_icon()
 
-        # Start Network Async Worker
         self.worker = QtNetworkWorker(self.bulb_ip, self.command_queue)
         self.worker.gui_signal.connect(self.handle_gui_signal)
         self.worker.start()
 
-        # Discovery Worker
         self.discovery_worker = DiscoveryWorker()
         self.discovery_worker.bulbs_discovered.connect(self.on_discovery_results)
 
-        # Periodic State Poller (every 8s when idle)
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self.schedule_periodic_state_poll)
         self.poll_timer.start(8000)
 
-        # Auto-scan only if launched without an IP argument
         if bulb_ip is None:
             self.start_network_discovery()
 
     def setup_stylesheet(self):
-        self.setStyleSheet("""
-            QMainWindow {
-                background-color: #0e0f17;
-            }
-            QWidget {
-                color: #cdd6f4;
-                font-family: 'Segoe UI', sans-serif;
+        self.setStyleSheet(f"""
+            QMainWindow {{
+                background-color: #0b0b0d;
+            }}
+            QWidget {{
+                color: #f5f5f7;
+                font-family: '{UI_FONT}', 'Inter', 'SF Pro Display', 'Segoe UI', sans-serif;
                 font-size: 13px;
-            }
-            QFrame#Card {
-                background-color: #161726;
-                border: 1px solid #2a2a3e;
+            }}
+            QFrame#Sidebar {{
+                background-color: #121214;
+                border-right: 1px solid rgba(255, 255, 255, 0.07);
+            }}
+            QFrame#Card {{
+                background-color: #1c1c1e;
+                border: 1px solid rgba(255, 255, 255, 0.07);
+                border-radius: 14px;
+            }}
+            QFrame#SubCard {{
+                background-color: #141416;
+                border: 1px solid rgba(255, 255, 255, 0.06);
+                border-radius: 12px;
+            }}
+            QLabel#SectionTitle {{
+                color: #8e8e93;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QLabel#PageTitle {{
+                color: #ffffff;
+                font-size: 18px;
+                font-weight: 700;
+            }}
+            QLabel#ValueBadge {{
+                color: #ebebf5;
+                font-family: '{MONO_FONT}', 'Consolas', monospace;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton {{
+                background-color: #2c2c2e;
+                color: #f5f5f7;
+                border: none;
+                border-radius: 9px;
+                padding: 7px 14px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: #3a3a3c;
+            }}
+            QPushButton:pressed {{
+                background-color: #48484a;
+            }}
+            QPushButton:checked {{
+                background-color: #0a84ff;
+                color: #ffffff;
+            }}
+            QPushButton#NavBtn {{
+                background-color: transparent;
+                color: #98989d;
+                text-align: left;
+                padding: 9px 12px;
+                border-radius: 9px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QPushButton#NavBtn:hover {{
+                background-color: rgba(255, 255, 255, 0.06);
+                color: #ffffff;
+            }}
+            QPushButton#NavBtn:checked {{
+                background-color: rgba(10, 132, 255, 0.18);
+                color: #0a84ff;
+            }}
+            QPushButton#PrimaryBtn {{
+                background-color: #0a84ff;
+                color: #ffffff;
+            }}
+            QPushButton#PrimaryBtn:hover {{
+                background-color: #409cff;
+            }}
+            QPushButton#PowerOnBtn {{
+                background-color: rgba(48, 209, 88, 0.18);
+                color: #30d158;
+                border: 1px solid rgba(48, 209, 88, 0.35);
                 border-radius: 10px;
-            }
-            QTabWidget::pane {
-                border: 1px solid #2a2a3e;
-                background-color: #161726;
+                font-weight: 700;
+            }}
+            QPushButton#PowerOnBtn:hover {{
+                background-color: rgba(48, 209, 88, 0.28);
+            }}
+            QPushButton#PowerOffBtn {{
+                background-color: #2c2c2e;
+                color: #98989d;
+                border: 1px solid rgba(255, 255, 255, 0.08);
                 border-radius: 10px;
-            }
-            QTabBar::tab {
-                background-color: #10111d;
-                color: #a6adc8;
-                padding: 10px 16px;
-                font-weight: bold;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                margin-right: 2px;
-            }
-            QTabBar::tab:selected {
-                background-color: #161726;
-                color: #89b4fa;
-                border-bottom: 2px solid #89b4fa;
-            }
-            QPushButton {
-                background-color: #2b2d42;
-                color: #cdd6f4;
-                border: 1px solid #3c3e56;
-                border-radius: 6px;
-                padding: 7px 12px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #3d405b;
-                border-color: #89b4fa;
-            }
-            QPushButton#PrimaryBtn {
-                background-color: #89b4fa;
-                color: #11111b;
-                border: none;
-            }
-            QPushButton#PrimaryBtn:hover {
-                background-color: #b4befe;
-            }
-            QPushButton#PowerOnBtn {
-                background-color: #a6e3a1;
-                color: #11111b;
-                border: none;
-            }
-            QPushButton#PowerOffBtn {
-                background-color: #f38ba8;
-                color: #11111b;
-                border: none;
-            }
-            QPushButton#AlertBtn {
-                background-color: #fab387;
-                color: #11111b;
-                border: none;
-            }
-            QSlider::groove:horizontal {
-                height: 6px;
-                background: #2b2d42;
-                border-radius: 3px;
-            }
-            QSlider::sub-page:horizontal {
-                background: #89b4fa;
-                border-radius: 3px;
-            }
-            QSlider::handle:horizontal {
+                font-weight: 700;
+            }}
+            QPushButton#PowerOffBtn:hover {{
+                background-color: #3a3a3c;
+                color: #ffffff;
+            }}
+            QPushButton#AlertBtn {{
+                background-color: rgba(255, 159, 10, 0.16);
+                color: #ff9f0a;
+                border: 1px solid rgba(255, 159, 10, 0.30);
+            }}
+            QPushButton#AlertBtn:hover {{
+                background-color: rgba(255, 159, 10, 0.26);
+            }}
+            QSlider::groove:horizontal {{
+                height: 5px;
+                background: #2c2c2e;
+                border-radius: 2px;
+            }}
+            QSlider::sub-page:horizontal {{
+                background: #0a84ff;
+                border-radius: 2px;
+            }}
+            QSlider::handle:horizontal {{
                 background: #ffffff;
                 width: 16px;
-                margin-top: -5px;
-                margin-bottom: -5px;
+                height: 16px;
+                margin: -6px 0;
                 border-radius: 8px;
-                border: 1px solid #89b4fa;
-            }
-            QTextEdit {
-                background-color: #0e0f17;
-                color: #a6adc8;
-                font-family: 'Consolas', monospace;
-                font-size: 12px;
-                border: 1px solid #2a2a3e;
-                border-radius: 6px;
-            }
-            QComboBox {
-                background-color: #10111d;
-                border: 1px solid #3c3e56;
-                border-radius: 6px;
-                padding: 4px 10px;
-                color: #cdd6f4;
-                font-weight: bold;
-            }
-            QComboBox::drop-down {
+            }}
+            QComboBox {{
+                background-color: #2c2c2e;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 8px;
+                padding: 5px 10px;
+                color: #f5f5f7;
+                font-weight: 600;
+            }}
+            QComboBox::drop-down {{
                 border: none;
-            }
-            QRadioButton, QCheckBox {
+                width: 18px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: #1c1c1e;
+                color: #f5f5f7;
+                selection-background-color: #0a84ff;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+            }}
+            QCheckBox {{
                 spacing: 8px;
-                font-weight: bold;
-            }
+                color: #ebebf5;
+                font-weight: 500;
+            }}
+            QCheckBox::indicator {{
+                width: 18px;
+                height: 18px;
+                border-radius: 5px;
+                background-color: #2c2c2e;
+                border: 1px solid rgba(255, 255, 255, 0.14);
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: #0a84ff;
+                border-color: #0a84ff;
+            }}
+            QTextEdit {{
+                background-color: #141416;
+                color: #98989d;
+                font-family: '{MONO_FONT}', 'Consolas', monospace;
+                font-size: 12px;
+                border: 1px solid rgba(255, 255, 255, 0.07);
+                border-radius: 12px;
+                padding: 8px;
+            }}
         """)
 
+    def _make_card(self) -> Tuple[QFrame, QVBoxLayout]:
+        card = QFrame(self)
+        card.setObjectName("Card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+        return card, lay
+
+    def _section_label(self, text: str) -> QLabel:
+        lbl = QLabel(text, self)
+        lbl.setObjectName("SectionTitle")
+        return lbl
+
+    def _value_label(self, text: str) -> QLabel:
+        lbl = QLabel(text, self)
+        lbl.setObjectName("ValueBadge")
+        return lbl
+
     def setup_ui(self):
-        central_widget = QWidget(self)
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(16, 14, 16, 14)
-        main_layout.setSpacing(10)
+        root = QWidget(self)
+        self.setCentralWidget(root)
+        root_layout = QHBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        # Header Bar Card with Device Switcher & Scan
-        header_card = QFrame(self)
-        header_card.setObjectName("Card")
-        header_layout = QHBoxLayout(header_card)
-        header_layout.setContentsMargins(14, 10, 14, 10)
+        # ── Left Sidebar ──
+        sidebar = QFrame(self)
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(210)
+        sb_layout = QVBoxLayout(sidebar)
+        sb_layout.setContentsMargins(14, 18, 14, 16)
+        sb_layout.setSpacing(10)
 
-        title_lbl = QLabel("⚡ WIZ CYBERSTUDIO PRO", self)
-        title_lbl.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        header_layout.addWidget(title_lbl)
+        brand_lbl = QLabel("WiZ Studio", self)
+        brand_lbl.setStyleSheet("font-size: 17px; font-weight: 700; color: #ffffff;")
+        sb_layout.addWidget(brand_lbl)
 
-        header_layout.addStretch()
+        self.status_badge = QLabel(f"ONLINE · {self.bulb_ip}", self)
+        self.status_badge.setStyleSheet(f"color: #30d158; font-family: '{MONO_FONT}', monospace; font-size: 11px; font-weight: 600;")
+        sb_layout.addWidget(self.status_badge)
 
-        # Device selector dropdown
+        dev_row = QHBoxLayout()
+        dev_row.setSpacing(6)
         self.bulb_combo = QComboBox(self)
         self.bulb_combo.setEditable(True)
         self.bulb_combo.addItem(self.bulb_ip)
-        self.bulb_combo.setMinimumWidth(150)
         self.bulb_combo.currentTextChanged.connect(self.on_bulb_ip_changed)
-        header_layout.addWidget(self.bulb_combo)
+        dev_row.addWidget(self.bulb_combo, 1)
 
-        self.scan_btn = QPushButton("🔍 Scan", self)
+        self.scan_btn = QPushButton("Scan", self)
+        self.scan_btn.setFixedWidth(54)
+        self.scan_btn.setStyleSheet("padding: 5px 8px; font-size: 12px;")
         self.scan_btn.clicked.connect(self.start_network_discovery)
-        header_layout.addWidget(self.scan_btn)
+        dev_row.addWidget(self.scan_btn)
+        sb_layout.addLayout(dev_row)
 
-        self.status_badge = QLabel(f"ONLINE | {self.bulb_ip}", self)
-        self.status_badge.setStyleSheet("color: #a6e3a1; font-family: Consolas; font-weight: bold;")
-        header_layout.addWidget(self.status_badge)
+        sb_layout.addSpacing(6)
 
-        main_layout.addWidget(header_card)
+        # Navigation items
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        nav_items = [
+            ("Controls", 0),
+            ("Music Sync", 1),
+            ("Screen Match", 2),
+            ("Valorant", 3),
+            ("Calibration", 4),
+            ("Telemetry", 5),
+        ]
+        for title, idx in nav_items:
+            btn = QPushButton(title, self)
+            btn.setObjectName("NavBtn")
+            btn.setCheckable(True)
+            if idx == 0:
+                btn.setChecked(True)
+            btn.clicked.connect(lambda _, i=idx: self.pages.setCurrentIndex(i))
+            self.nav_group.addButton(btn, idx)
+            sb_layout.addWidget(btn)
 
-        # Master Power & Swatch Bar
-        power_card = QFrame(self)
-        power_card.setObjectName("Card")
-        power_layout = QHBoxLayout(power_card)
-        power_layout.setContentsMargins(14, 8, 14, 8)
+        sb_layout.addStretch()
 
-        self.power_btn = QPushButton("🔌 POWER: ON", self)
-        self.power_btn.setObjectName("PowerOnBtn")
-        self.power_btn.setMinimumHeight(36)
-        self.power_btn.clicked.connect(self.toggle_power)
-        power_layout.addWidget(self.power_btn)
+        credit_lbl = QLabel(
+            'Developed &amp; packaged by<br>'
+            '<a href="https://github.com/BUTDRILL1" style="color: #0a84ff; text-decoration: none; font-weight: 600;">@BUTDRILL1 (GitHub)</a>',
+            self,
+        )
+        credit_lbl.setAlignment(Qt.AlignCenter)
+        credit_lbl.setOpenExternalLinks(True)
+        credit_lbl.setStyleSheet("color: #8e8e93; font-size: 11px; padding-bottom: 2px;")
+        sb_layout.addWidget(credit_lbl)
 
-        power_layout.addStretch()
+        # Pinned Bulb Power & Live Swatch Pod
+        pod = QFrame(self)
+        pod.setObjectName("Card")
+        pod_layout = QHBoxLayout(pod)
+        pod_layout.setContentsMargins(10, 10, 10, 10)
+        pod_layout.setSpacing(8)
 
         self.swatch_box = QLabel(self)
-        self.swatch_box.setFixedSize(65, 32)
+        self.swatch_box.setFixedSize(34, 34)
         self.swatch_box.setCursor(Qt.PointingHandCursor)
-        self.swatch_box.setStyleSheet("background-color: #ffffff; border: 2px solid #89b4fa; border-radius: 6px;")
         self.swatch_box.mousePressEvent = lambda e: self.open_color_picker()
-        power_layout.addWidget(self.swatch_box)
+        pod_layout.addWidget(self.swatch_box)
 
-        main_layout.addWidget(power_card)
+        self.power_btn = QPushButton("Power ON", self)
+        self.power_btn.setObjectName("PowerOnBtn")
+        self.power_btn.setMinimumHeight(34)
+        self.power_btn.clicked.connect(self.toggle_power)
+        pod_layout.addWidget(self.power_btn, 1)
 
-        # Tab Navigation
-        self.tabs = QTabWidget(self)
-        main_layout.addWidget(self.tabs)
+        sb_layout.addWidget(pod)
+        root_layout.addWidget(sidebar)
+
+        # ── Right Content Stack ──
+        self.pages = QStackedWidget(self)
+        root_layout.addWidget(self.pages, 1)
 
         self.tab_controls = QWidget()
         self.tab_music = QWidget()
@@ -741,12 +814,15 @@ class WizCyberStudioQt(QMainWindow):
         self.tab_advanced = QWidget()
         self.tab_logs = QWidget()
 
-        self.tabs.addTab(self.tab_controls, "STUDIO CONTROLS")
-        self.tabs.addTab(self.tab_music, "MUSIC BEAT SYNC")
-        self.tabs.addTab(self.tab_screen, "SCREEN MATCH")
-        self.tabs.addTab(self.tab_valorant, "VALORANT")
-        self.tabs.addTab(self.tab_advanced, "ADVANCED")
-        self.tabs.addTab(self.tab_logs, "TELEMETRY")
+        for page in (
+            self.tab_controls,
+            self.tab_music,
+            self.tab_screen,
+            self.tab_valorant,
+            self.tab_advanced,
+            self.tab_logs,
+        ):
+            self.pages.addWidget(page)
 
         self.setup_tab_controls()
         self.setup_tab_music()
@@ -754,95 +830,89 @@ class WizCyberStudioQt(QMainWindow):
         self.setup_tab_valorant()
         self.setup_tab_advanced()
         self.setup_tab_logs()
+        self.update_swatch()
+
+    def _page_layout(self, widget: QWidget, title: str, right_widget: Optional[QWidget] = None) -> QVBoxLayout:
+        lay = QVBoxLayout(widget)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(12)
+        hdr = QHBoxLayout()
+        t_lbl = QLabel(title, self)
+        t_lbl.setObjectName("PageTitle")
+        hdr.addWidget(t_lbl)
+        hdr.addStretch()
+        if right_widget is not None:
+            hdr.addWidget(right_widget)
+        lay.addLayout(hdr)
+        return lay
 
     def setup_tab_controls(self):
-        layout = QVBoxLayout(self.tab_controls)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
+        wheel_btn = QPushButton("Color Wheel", self)
+        wheel_btn.setObjectName("PrimaryBtn")
+        wheel_btn.clicked.connect(self.open_color_picker)
+        layout = self._page_layout(self.tab_controls, "Studio Controls", wheel_btn)
 
-        sys_picker_btn = QPushButton("🎨 OPEN SYSTEM COLOR WHEEL", self)
-        sys_picker_btn.setObjectName("PrimaryBtn")
-        sys_picker_btn.setMinimumHeight(36)
-        sys_picker_btn.clicked.connect(self.open_color_picker)
-        layout.addWidget(sys_picker_btn)
+        # Brightness & White Temp Card
+        sliders_card, sliders_lay = self._make_card()
 
-        sliders_card = QFrame(self)
-        sliders_card.setObjectName("Card")
-        sliders_layout = QVBoxLayout(sliders_card)
-        sliders_layout.setContentsMargins(12, 12, 12, 12)
-
-        # Brightness Slider 1
         b_hdr = QHBoxLayout()
-        b_hdr.addWidget(QLabel("BRIGHTNESS", self))
+        b_hdr.addWidget(self._section_label("BRIGHTNESS"))
         b_hdr.addStretch()
-        self.bright_lbl_1 = QLabel("100%", self)
-        self.bright_lbl_1.setStyleSheet("color: #89b4fa; font-weight: bold;")
+        self.bright_lbl_1 = self._value_label("100%")
         b_hdr.addWidget(self.bright_lbl_1)
-        sliders_layout.addLayout(b_hdr)
+        sliders_lay.addLayout(b_hdr)
 
         self.bright_slider_1 = QSlider(Qt.Horizontal, self)
         self.bright_slider_1.setRange(0, 100)
         self.bright_slider_1.setValue(100)
         self.bright_slider_1.valueChanged.connect(self.sync_brightness_from_slider)
-        sliders_layout.addWidget(self.bright_slider_1)
+        sliders_lay.addWidget(self.bright_slider_1)
 
-        # Temperature
         t_hdr = QHBoxLayout()
-        t_hdr.addWidget(QLabel("WHITE TEMPERATURE", self))
+        t_hdr.addWidget(self._section_label("WHITE TEMPERATURE"))
         t_hdr.addStretch()
-        self.temp_lbl = QLabel("4000K", self)
-        self.temp_lbl.setStyleSheet("color: #f9e2af; font-weight: bold;")
+        self.temp_lbl = self._value_label("4000K")
         t_hdr.addWidget(self.temp_lbl)
-        sliders_layout.addLayout(t_hdr)
+        sliders_lay.addLayout(t_hdr)
 
         self.temp_slider = QSlider(Qt.Horizontal, self)
         self.temp_slider.setRange(2200, 6500)
         self.temp_slider.setValue(4000)
         self.temp_slider.valueChanged.connect(lambda v: self.debounce('temp', self.dispatch_colortemp, v))
-        sliders_layout.addWidget(self.temp_slider)
-
+        sliders_lay.addWidget(self.temp_slider)
         layout.addWidget(sliders_card)
 
-        # 2D Spectrum Card
-        spectrum_card = QFrame(self)
-        spectrum_card.setObjectName("Card")
-        spectrum_layout = QVBoxLayout(spectrum_card)
-        spectrum_layout.setContentsMargins(12, 10, 12, 10)
-        spectrum_layout.addWidget(QLabel("2D HSV COLOR SPECTRUM", self))
-
-        self.spectrum_widget = SpectrumWidget(width=500, height=75, parent=self)
+        # Spectrum Card
+        spec_card, spec_lay = self._make_card()
+        spec_lay.addWidget(self._section_label("COLOR SPECTRUM"))
+        self.spectrum_widget = SpectrumWidget(width=560, height=88, parent=self)
         self.spectrum_widget.colorPicked.connect(self.apply_spectrum_rgb)
-        spectrum_layout.addWidget(self.spectrum_widget)
+        spec_lay.addWidget(self.spectrum_widget)
+        layout.addWidget(spec_card)
 
-        layout.addWidget(spectrum_card)
-
-        # Custom Scene Presets Card
-        scene_card = QFrame(self)
-        scene_card.setObjectName("Card")
-        scene_layout = QVBoxLayout(scene_card)
-        scene_layout.setContentsMargins(12, 10, 12, 10)
-        
-        scene_hdr = QHBoxLayout()
-        scene_hdr.addWidget(QLabel("CUSTOM SCENE PRESETS", self))
-        scene_hdr.addStretch()
-        save_scene_btn = QPushButton("💾 Save Current", self)
-        save_scene_btn.clicked.connect(self.save_custom_scene_dialog)
-        scene_hdr.addWidget(save_scene_btn)
-        scene_layout.addLayout(scene_hdr)
+        # Custom Scenes Card
+        scene_card, scene_lay = self._make_card()
+        s_hdr = QHBoxLayout()
+        s_hdr.addWidget(self._section_label("SCENES"))
+        s_hdr.addStretch()
+        save_btn = QPushButton("+ Save Current", self)
+        save_btn.setStyleSheet("padding: 4px 10px; font-size: 12px;")
+        save_btn.clicked.connect(self.save_custom_scene_dialog)
+        s_hdr.addWidget(save_btn)
+        scene_lay.addLayout(s_hdr)
 
         self.scene_row = QHBoxLayout()
+        self.scene_row.setSpacing(6)
         self.refresh_scene_buttons()
-        scene_layout.addLayout(self.scene_row)
-
+        scene_lay.addLayout(self.scene_row)
         layout.addWidget(scene_card)
+        layout.addStretch()
 
     def refresh_scene_buttons(self):
-        # Clear existing buttons in scene_row
         while self.scene_row.count():
             item = self.scene_row.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-
         for name, data in self.custom_scenes.items():
             btn = QPushButton(name, self)
             btn.clicked.connect(lambda _, s=data: self.apply_scene_data(s))
@@ -857,82 +927,74 @@ class WizCyberStudioQt(QMainWindow):
             self.apply_temp_preset(val)
 
     def save_custom_scene_dialog(self):
-        name, ok = QInputDialog.getText(self, "Save Custom Scene", "Enter scene name:")
+        name, ok = QInputDialog.getText(self, "Save Custom Scene", "Scene name:")
         if ok and name.strip():
+            key = name.strip()
             if self.mode_is_rgb:
-                self.custom_scenes[f"✨ {name.strip()}"] = ("rgb", self.rgb_val, self.brightness_val)
+                self.custom_scenes[key] = ("rgb", self.rgb_val, self.brightness_val)
             else:
-                self.custom_scenes[f"✨ {name.strip()}"] = ("temp", self.color_temp_val, self.brightness_val)
+                self.custom_scenes[key] = ("temp", self.color_temp_val, self.brightness_val)
             self.refresh_scene_buttons()
-            self.log_status(f"Saved custom scene: {name}")
+            self.log_status(f"Saved scene: {key}")
 
     def setup_tab_music(self):
-        layout = QVBoxLayout(self.tab_music)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-
-        self.music_chk = QCheckBox("🎵 ENABLE MUSIC BEAT SYNC", self)
+        self.music_chk = QCheckBox("Enable Music Sync", self)
         self.music_chk.toggled.connect(self.on_music_sync_toggle)
-        layout.addWidget(self.music_chk)
+        layout = self._page_layout(self.tab_music, "Music Beat Sync", self.music_chk)
 
-        # Real-time Live Audio VU Equalizer Visualizer
         self.audio_visualizer = AudioVisualizerWidget(self.music_sync, self)
         layout.addWidget(self.audio_visualizer)
 
-        audio_card = QFrame(self)
-        audio_card.setObjectName("Card")
-        audio_layout = QVBoxLayout(audio_card)
-        audio_layout.setContentsMargins(12, 10, 12, 10)
-        audio_layout.addWidget(QLabel("AUDIO INPUT SOURCE", self))
+        # Source + Intensity Row
+        row_top = QHBoxLayout()
+        row_top.setSpacing(10)
 
+        src_card, src_lay = self._make_card()
+        src_lay.addWidget(self._section_label("INPUT SOURCE"))
         self.audio_group = QButtonGroup(self)
-        audio_row = QHBoxLayout()
-        
-        self.radio_sys = QRadioButton("🎧 LAPTOP SYSTEM AUDIO", self)
+        self.audio_group.setExclusive(True)
+        src_row = QHBoxLayout()
+        src_row.setSpacing(6)
+        self.radio_sys = QPushButton("System", self)
+        self.radio_sys.setCheckable(True)
         self.radio_sys.setChecked(True)
-        self.radio_mic = QRadioButton("🎙️ MICROPHONE", self)
-
+        self.radio_mic = QPushButton("Mic", self)
+        self.radio_mic.setCheckable(True)
         self.audio_group.addButton(self.radio_sys)
         self.audio_group.addButton(self.radio_mic)
         self.audio_group.buttonClicked.connect(self.on_audio_source_change)
+        src_row.addWidget(self.radio_sys)
+        src_row.addWidget(self.radio_mic)
+        src_lay.addLayout(src_row)
+        row_top.addWidget(src_card, 1)
 
-        audio_row.addWidget(self.radio_sys)
-        audio_row.addWidget(self.radio_mic)
-        audio_layout.addLayout(audio_row)
-        layout.addWidget(audio_card)
-
-        strobe_card = QFrame(self)
-        strobe_card.setObjectName("Card")
-        strobe_layout = QVBoxLayout(strobe_card)
-        strobe_layout.setContentsMargins(12, 10, 12, 10)
-        strobe_layout.addWidget(QLabel("STROBING INTENSITY PRESET", self))
-
+        int_card, int_lay = self._make_card()
+        int_lay.addWidget(self._section_label("INTENSITY"))
         self.strobe_group = QButtonGroup(self)
-        strobe_row = QHBoxLayout()
-
-        self.radio_high = QRadioButton("🔥 HIGH", self)
-        self.radio_low = QRadioButton("🍃 LOW", self)
-        self.radio_def = QRadioButton("⚡ DEFAULT", self)
+        self.strobe_group.setExclusive(True)
+        int_row = QHBoxLayout()
+        int_row.setSpacing(6)
+        self.radio_low = QPushButton("Low", self)
+        self.radio_low.setCheckable(True)
+        self.radio_def = QPushButton("Default", self)
+        self.radio_def.setCheckable(True)
         self.radio_def.setChecked(True)
-
-        self.strobe_group.addButton(self.radio_high)
-        self.strobe_group.addButton(self.radio_low)
-        self.strobe_group.addButton(self.radio_def)
+        self.radio_high = QPushButton("High", self)
+        self.radio_high.setCheckable(True)
+        for b in (self.radio_low, self.radio_def, self.radio_high):
+            self.strobe_group.addButton(b)
+            int_row.addWidget(b)
         self.strobe_group.buttonClicked.connect(self.on_strobe_preset_change)
+        int_lay.addLayout(int_row)
+        row_top.addWidget(int_card, 1)
 
-        strobe_row.addWidget(self.radio_high)
-        strobe_row.addWidget(self.radio_low)
-        strobe_row.addWidget(self.radio_def)
-        strobe_layout.addLayout(strobe_row)
-        layout.addWidget(strobe_card)
+        layout.addLayout(row_top)
 
-        theme_card = QFrame(self)
-        theme_card.setObjectName("Card")
-        theme_layout = QVBoxLayout(theme_card)
-        theme_layout.setContentsMargins(12, 10, 12, 10)
-        theme_layout.addWidget(QLabel("COLOR THEME", self))
-
+        # Themes Card
+        theme_card, theme_lay = self._make_card()
+        theme_lay.addWidget(self._section_label("THEME"))
         theme_row = QHBoxLayout()
+        theme_row.setSpacing(6)
         themes = [("Rainbow", "rainbow"), ("Club", "club"), ("Strobe", "strobe"), ("Fire", "fire"), ("Ocean", "ocean"), ("Sesh", "sesh")]
         self.theme_btns = {}
         for label, key in themes:
@@ -942,324 +1004,261 @@ class WizCyberStudioQt(QMainWindow):
             theme_row.addWidget(btn)
             self.theme_btns[key] = btn
         self.theme_btns['rainbow'].setChecked(True)
-        theme_layout.addLayout(theme_row)
+        theme_lay.addLayout(theme_row)
         layout.addWidget(theme_card)
 
-        shared_card = QFrame(self)
-        shared_card.setObjectName("Card")
-        shared_layout = QVBoxLayout(shared_card)
-        shared_layout.setContentsMargins(12, 10, 12, 10)
-        
-        shared_layout.addWidget(QLabel("SHARED SYNC SETTINGS", self))
+        # FPS + Brightness + Flash Alert Card
+        sync_card, sync_lay = self._make_card()
 
         l_hdr = QHBoxLayout()
-        l_hdr.addWidget(QLabel("⚡ LATENCY KNOB", self))
+        l_hdr.addWidget(self._section_label("SYNC RATE"))
         l_hdr.addStretch()
-        self.latency_lbl_music = QLabel("50 FPS (20 ms)", self)
-        self.latency_lbl_music.setStyleSheet("color: #a6e3a1; font-weight: bold;")
+        self.latency_lbl_music = self._value_label("50 FPS (20 ms)")
         l_hdr.addWidget(self.latency_lbl_music)
-        shared_layout.addLayout(l_hdr)
+        sync_lay.addLayout(l_hdr)
 
         self.latency_slider_music = QSlider(Qt.Horizontal, self)
         self.latency_slider_music.setRange(4, 100)
         self.latency_slider_music.setValue(50)
         self.latency_slider_music.valueChanged.connect(self.on_latency_knob_change)
-        shared_layout.addWidget(self.latency_slider_music)
+        sync_lay.addWidget(self.latency_slider_music)
 
         b_hdr = QHBoxLayout()
-        b_hdr.addWidget(QLabel("BRIGHTNESS INTENSITY", self))
+        b_hdr.addWidget(self._section_label("BRIGHTNESS"))
         b_hdr.addStretch()
-        self.bright_lbl_3 = QLabel("100%", self)
-        self.bright_lbl_3.setStyleSheet("color: #89b4fa; font-weight: bold;")
+        self.bright_lbl_3 = self._value_label("100%")
         b_hdr.addWidget(self.bright_lbl_3)
-        shared_layout.addLayout(b_hdr)
+        sync_lay.addLayout(b_hdr)
 
         self.bright_slider_3 = QSlider(Qt.Horizontal, self)
         self.bright_slider_3.setRange(0, 100)
         self.bright_slider_3.setValue(100)
         self.bright_slider_3.valueChanged.connect(self.sync_brightness_from_slider)
-        shared_layout.addWidget(self.bright_slider_3)
+        sync_lay.addWidget(self.bright_slider_3)
 
-        self.alerts_chk_music = QCheckBox("🔔 ENABLE NOTIFICATION FLASH ALERTS", self)
+        alert_row = QHBoxLayout()
+        self.alerts_chk_music = QCheckBox("Notification Flash Alerts", self)
         self.alerts_chk_music.setChecked(True)
         self.alerts_chk_music.toggled.connect(self.on_alerts_toggle)
-        shared_layout.addWidget(self.alerts_chk_music)
+        alert_row.addWidget(self.alerts_chk_music)
+        alert_row.addStretch()
+        test_btn = QPushButton("Test Flash", self)
+        test_btn.setObjectName("AlertBtn")
+        test_btn.clicked.connect(self.trigger_test_alert)
+        alert_row.addWidget(test_btn)
+        sync_lay.addLayout(alert_row)
 
-        test_alert_btn = QPushButton("🚨 TEST NOTIFICATION", self)
-        test_alert_btn.setObjectName("AlertBtn")
-        test_alert_btn.setMinimumHeight(30)
-        test_alert_btn.clicked.connect(self.trigger_test_alert)
-        shared_layout.addWidget(test_alert_btn)
-
-        layout.addWidget(shared_card)
+        layout.addWidget(sync_card)
         layout.addStretch()
 
     def setup_tab_screen(self):
-        layout = QVBoxLayout(self.tab_screen)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-
-        self.screen_chk = QCheckBox("🖥️ ENABLE SCREEN MATCH", self)
+        self.screen_chk = QCheckBox("Enable Screen Match", self)
         self.screen_chk.toggled.connect(self.on_screen_sync_toggle)
-        layout.addWidget(self.screen_chk)
+        layout = self._page_layout(self.tab_screen, "Screen Ambilight", self.screen_chk)
 
-        # Real-time Live Screen Ambience Visualizer
         self.screen_preview = ScreenPreviewWidget(self.screen_sync, self)
         layout.addWidget(self.screen_preview)
 
-        spatial_card = QFrame(self)
-        spatial_card.setObjectName("Card")
-        spatial_layout = QVBoxLayout(spatial_card)
-        spatial_layout.setContentsMargins(12, 10, 12, 10)
-        
-        hdr = QLabel("SPATIAL BULB ARRANGEMENT (EDGE SYNC)", self)
-        spatial_layout.addWidget(hdr)
+        # Clean Grid Zone Selector
+        spatial_card, spatial_lay = self._make_card()
+        spatial_lay.addWidget(self._section_label("CAPTURE ZONE"))
 
-        self.spatial_container = QWidget(self)
-        self.spatial_container.setFixedSize(500, 220)
-        self.spatial_container.setStyleSheet("background-color: #11111b; border: 1px solid #2a2a3e; border-radius: 8px;")
-
-        laptop_lbl = QLabel("LAPTOP DISPLAY", self.spatial_container)
-        laptop_lbl.setAlignment(Qt.AlignCenter)
-        laptop_lbl.setGeometry(140, 120, 220, 80)
-        laptop_lbl.setStyleSheet("background-color: #2b2d42; color: #cdd6f4; font-weight: bold; font-size: 13px; border-radius: 4px;")
-
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        zones = [
+            ("Top Left", "top_left", 0, 0),
+            ("Top Center", "top_center", 0, 1),
+            ("Top Right", "top_right", 0, 2),
+            ("Left Edge", "mid_left", 1, 0),
+            ("Full Screen", "full_screen", 1, 1),
+            ("Right Edge", "mid_right", 1, 2),
+        ]
         self.spatial_btns = {}
-        def create_spatial_btn(name, id_str, x, y, w, h):
-            btn = QPushButton(name, self.spatial_container)
-            btn.setGeometry(x, y, w, h)
-            btn.setStyleSheet("background-color: #313244; color: #a6adc8; border-radius: 16px; font-weight: bold;")
-            btn.clicked.connect(lambda _, s=id_str: self.on_spatial_select(s))
-            self.spatial_btns[id_str] = btn
-
-        create_spatial_btn("L", "mid_left", 30, 90, 60, 60)
-        create_spatial_btn("TL", "top_left", 50, 20, 70, 45)
-        create_spatial_btn("TC", "top_center", 190, 15, 120, 40)
-        create_spatial_btn("ALL", "full_screen", 200, 65, 100, 36)
-        create_spatial_btn("TR", "top_right", 380, 20, 70, 45)
-        create_spatial_btn("R", "mid_right", 410, 90, 60, 60)
+        for title, region_id, r, c in zones:
+            btn = QPushButton(title, self)
+            btn.setCheckable(True)
+            btn.setMinimumHeight(38)
+            btn.clicked.connect(lambda _, s=region_id: self.on_spatial_select(s))
+            grid.addWidget(btn, r, c)
+            self.spatial_btns[region_id] = btn
 
         self.active_spatial = 'full_screen'
-        spatial_layout.addWidget(self.spatial_container, alignment=Qt.AlignCenter)
+        self.update_spatial_ui()
+        spatial_lay.addLayout(grid)
         layout.addWidget(spatial_card)
 
-        shared_card = QFrame(self)
-        shared_card.setObjectName("Card")
-        shared_layout = QVBoxLayout(shared_card)
-        shared_layout.setContentsMargins(12, 10, 12, 10)
-        
-        shared_layout.addWidget(QLabel("SHARED SYNC SETTINGS", self))
+        # Shared Sync Controls
+        sync_card, sync_lay = self._make_card()
 
         l_hdr = QHBoxLayout()
-        l_hdr.addWidget(QLabel("⚡ LATENCY KNOB", self))
+        l_hdr.addWidget(self._section_label("SYNC RATE"))
         l_hdr.addStretch()
-        self.latency_lbl = QLabel("50 FPS (20 ms)", self)
-        self.latency_lbl.setStyleSheet("color: #a6e3a1; font-weight: bold;")
+        self.latency_lbl = self._value_label("50 FPS (20 ms)")
         l_hdr.addWidget(self.latency_lbl)
-        shared_layout.addLayout(l_hdr)
+        sync_lay.addLayout(l_hdr)
 
         self.latency_slider = QSlider(Qt.Horizontal, self)
         self.latency_slider.setRange(4, 100)
         self.latency_slider.setValue(50)
         self.latency_slider.valueChanged.connect(self.on_latency_knob_change)
-        shared_layout.addWidget(self.latency_slider)
+        sync_lay.addWidget(self.latency_slider)
 
         b_hdr = QHBoxLayout()
-        b_hdr.addWidget(QLabel("BRIGHTNESS INTENSITY", self))
+        b_hdr.addWidget(self._section_label("BRIGHTNESS"))
         b_hdr.addStretch()
-        self.bright_lbl_2 = QLabel("100%", self)
-        self.bright_lbl_2.setStyleSheet("color: #89b4fa; font-weight: bold;")
+        self.bright_lbl_2 = self._value_label("100%")
         b_hdr.addWidget(self.bright_lbl_2)
-        shared_layout.addLayout(b_hdr)
+        sync_lay.addLayout(b_hdr)
 
         self.bright_slider_2 = QSlider(Qt.Horizontal, self)
         self.bright_slider_2.setRange(0, 100)
         self.bright_slider_2.setValue(100)
         self.bright_slider_2.valueChanged.connect(self.sync_brightness_from_slider)
-        shared_layout.addWidget(self.bright_slider_2)
+        sync_lay.addWidget(self.bright_slider_2)
 
-        self.alerts_chk = QCheckBox("🔔 ENABLE NOTIFICATION FLASH ALERTS", self)
+        alert_row = QHBoxLayout()
+        self.alerts_chk = QCheckBox("Notification Flash Alerts", self)
         self.alerts_chk.setChecked(True)
         self.alerts_chk.toggled.connect(self.on_alerts_toggle)
-        shared_layout.addWidget(self.alerts_chk)
+        alert_row.addWidget(self.alerts_chk)
+        alert_row.addStretch()
+        test_btn = QPushButton("Test Flash", self)
+        test_btn.setObjectName("AlertBtn")
+        test_btn.clicked.connect(self.trigger_test_alert)
+        alert_row.addWidget(test_btn)
+        sync_lay.addLayout(alert_row)
 
-        test_alert_btn = QPushButton("🚨 TEST NOTIFICATION", self)
-        test_alert_btn.setObjectName("AlertBtn")
-        test_alert_btn.setMinimumHeight(30)
-        test_alert_btn.clicked.connect(self.trigger_test_alert)
-        shared_layout.addWidget(test_alert_btn)
-
-        layout.addWidget(shared_card)
+        layout.addWidget(sync_card)
         layout.addStretch()
-        
-        self.update_spatial_ui()
 
     def setup_tab_valorant(self):
-        layout = QVBoxLayout(self.tab_valorant)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-
-        # Master Toggle Card
-        toggle_card = QFrame(self)
-        toggle_card.setObjectName("Card")
-        toggle_layout = QVBoxLayout(toggle_card)
-        toggle_layout.setContentsMargins(12, 12, 12, 12)
-
-        self.valo_chk = QCheckBox("ENABLE VALORANT ENGINE", self)
-        self.valo_chk.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        self.valo_chk.setStyleSheet("color: #89b4fa; padding: 4px;")
+        self.valo_chk = QCheckBox("Enable Valorant Engine", self)
         self.valo_chk.toggled.connect(self.on_valorant_toggle)
-        toggle_layout.addWidget(self.valo_chk)
-
-        layout.addWidget(toggle_card)
-
-        # Live Game Telemetry Widget Card
-        preview_card = QFrame(self)
-        preview_card.setObjectName("Card")
-        preview_layout = QVBoxLayout(preview_card)
-        preview_layout.setContentsMargins(10, 10, 10, 10)
-        preview_layout.addWidget(QLabel("LIVE GAME TELEMETRY & HUD MONITOR", self))
+        layout = self._page_layout(self.tab_valorant, "Valorant Telemetry", self.valo_chk)
 
         self.valo_status_widget = ValorantStatusWidget(self.valorant_engine, self)
-        preview_layout.addWidget(self.valo_status_widget)
-        layout.addWidget(preview_card)
+        layout.addWidget(self.valo_status_widget)
 
-        # Configuration Deck Card
-        config_card = QFrame(self)
-        config_card.setObjectName("Card")
-        config_layout = QVBoxLayout(config_card)
-        config_layout.setContentsMargins(12, 10, 12, 10)
+        cfg_card, cfg_lay = self._make_card()
 
-        # Agent Profile & Latency Preset Selectors
-        selectors_row = QHBoxLayout()
+        sel_row = QHBoxLayout()
+        sel_row.setSpacing(12)
 
-        agent_col = QVBoxLayout()
-        agent_col.addWidget(QLabel("AGENT PROFILE", self))
+        ag_col = QVBoxLayout()
+        ag_col.addWidget(self._section_label("AGENT PROFILE"))
         self.valo_agent_combo = QComboBox(self)
         for agent in self.valorant_engine.AGENT_PROFILES.keys():
             self.valo_agent_combo.addItem(agent)
         self.valo_agent_combo.setCurrentText("Sage")
         self.valo_agent_combo.currentTextChanged.connect(self.on_valo_agent_changed)
-        agent_col.addWidget(self.valo_agent_combo)
-        selectors_row.addLayout(agent_col)
+        ag_col.addWidget(self.valo_agent_combo)
+        sel_row.addLayout(ag_col, 1)
 
-        mode_col = QVBoxLayout()
-        mode_col.addWidget(QLabel("PERFORMANCE MODE", self))
+        md_col = QVBoxLayout()
+        md_col.addWidget(self._section_label("PERFORMANCE"))
         self.valo_preset_combo = QComboBox(self)
         self.valo_preset_combo.addItem("Competitive (30 FPS)", "competitive")
         self.valo_preset_combo.addItem("Ultra (50 FPS)", "ultra")
         self.valo_preset_combo.addItem("Chill (15 FPS)", "chill")
         self.valo_preset_combo.currentIndexChanged.connect(self.on_valo_preset_changed)
-        mode_col.addWidget(self.valo_preset_combo)
-        selectors_row.addLayout(mode_col)
+        md_col.addWidget(self.valo_preset_combo)
+        sel_row.addLayout(md_col, 1)
 
-        config_layout.addLayout(selectors_row)
+        cfg_lay.addLayout(sel_row)
+        cfg_lay.addWidget(self._section_label("REACTIVE TRIGGERS"))
 
-        # Feature Toggles
-        config_layout.addWidget(QLabel("REACTIVE LIGHTING FEATURES", self))
-
-        feat_layout = QVBoxLayout()
-        feat_layout.setSpacing(6)
-
-        self.valo_damage_chk = QCheckBox("Damage Vignette Flash (Blood Red)", self)
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.valo_damage_chk = QCheckBox("Damage Vignette Flash", self)
         self.valo_damage_chk.setChecked(True)
         self.valo_damage_chk.toggled.connect(lambda c: setattr(self.valorant_engine, 'enable_damage_flash', c))
-        feat_layout.addWidget(self.valo_damage_chk)
+        grid.addWidget(self.valo_damage_chk, 0, 0)
 
-        self.valo_hp_chk = QCheckBox("Low Health Warning Glow", self)
+        self.valo_hp_chk = QCheckBox("Low Health Warning", self)
         self.valo_hp_chk.setChecked(True)
         self.valo_hp_chk.toggled.connect(lambda c: setattr(self.valorant_engine, 'enable_hp_monitor', c))
-        feat_layout.addWidget(self.valo_hp_chk)
+        grid.addWidget(self.valo_hp_chk, 0, 1)
 
-        self.valo_minimap_chk = QCheckBox("Minimap Peripheral Motion Scanner", self)
+        self.valo_minimap_chk = QCheckBox("Minimap Scanner", self)
         self.valo_minimap_chk.setChecked(True)
         self.valo_minimap_chk.toggled.connect(lambda c: setattr(self.valorant_engine, 'enable_minimap_scanner', c))
-        feat_layout.addWidget(self.valo_minimap_chk)
+        grid.addWidget(self.valo_minimap_chk, 1, 0)
 
-        self.valo_kill_chk = QCheckBox("Elimination / Headshot Flash (Radiant Gold)", self)
+        self.valo_kill_chk = QCheckBox("Elimination Gold Flash", self)
         self.valo_kill_chk.setChecked(True)
         self.valo_kill_chk.toggled.connect(lambda c: setattr(self.valorant_engine, 'enable_kill_flash', c))
-        feat_layout.addWidget(self.valo_kill_chk)
+        grid.addWidget(self.valo_kill_chk, 1, 1)
 
-        self.valo_spike_chk = QCheckBox("Spike 45s Accelerating Countdown Strobe", self)
+        self.valo_spike_chk = QCheckBox("Spike 45s Countdown Strobe", self)
         self.valo_spike_chk.setChecked(True)
         self.valo_spike_chk.toggled.connect(lambda c: setattr(self.valorant_engine, 'enable_spike_strobe', c))
-        feat_layout.addWidget(self.valo_spike_chk)
+        grid.addWidget(self.valo_spike_chk, 2, 0, 1, 2)
+        cfg_lay.addLayout(grid)
 
-        config_layout.addLayout(feat_layout)
-
-        # Brightness Slider
         b_hdr = QHBoxLayout()
-        b_hdr.addWidget(QLabel("BRIGHTNESS INTENSITY", self))
+        b_hdr.addWidget(self._section_label("BRIGHTNESS"))
         b_hdr.addStretch()
-        self.bright_lbl_4 = QLabel("100%", self)
-        self.bright_lbl_4.setStyleSheet("color: #89b4fa; font-weight: bold;")
+        self.bright_lbl_4 = self._value_label("100%")
         b_hdr.addWidget(self.bright_lbl_4)
-        config_layout.addLayout(b_hdr)
+        cfg_lay.addLayout(b_hdr)
 
         self.bright_slider_4 = QSlider(Qt.Horizontal, self)
         self.bright_slider_4.setRange(0, 100)
         self.bright_slider_4.setValue(100)
         self.bright_slider_4.valueChanged.connect(self.sync_brightness_from_slider)
-        config_layout.addWidget(self.bright_slider_4)
+        cfg_lay.addWidget(self.bright_slider_4)
 
-        # Calibration button
-        self.valo_calib_btn = QPushButton("Auto-Calibrate Screen Viewport", self)
-        self.valo_calib_btn.setMinimumHeight(30)
+        self.valo_calib_btn = QPushButton("Auto-Calibrate Viewport", self)
         self.valo_calib_btn.clicked.connect(self.on_valo_calibrate_clicked)
-        config_layout.addWidget(self.valo_calib_btn)
+        cfg_lay.addWidget(self.valo_calib_btn)
 
-        layout.addWidget(config_card)
+        layout.addWidget(cfg_card)
         layout.addStretch()
 
     def setup_tab_advanced(self):
-        layout = QVBoxLayout(self.tab_advanced)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-
-        self.cal_enable_chk = QCheckBox("ENABLE WIZ LED COLOR CORRECTION", self)
+        self.cal_enable_chk = QCheckBox("Enable LED Calibration", self)
         self.cal_enable_chk.setChecked(color_corrector.enabled)
         self.cal_enable_chk.toggled.connect(self.on_color_calibration_change)
-        layout.addWidget(self.cal_enable_chk)
+        layout = self._page_layout(self.tab_advanced, "Color Calibration", self.cal_enable_chk)
 
-        cal_card = QFrame(self)
-        cal_card.setObjectName("Card")
-        cal_layout = QVBoxLayout(cal_card)
-        cal_layout.setContentsMargins(12, 12, 12, 12)
-        cal_layout.setSpacing(8)
+        cal_card, cal_lay = self._make_card()
+        cal_lay.setSpacing(7)
 
         self.cal_sliders = {}
         self.cal_labels = {}
         specs = [
-            ("gamma", "GAMMA CORRECTION", 100, 300, 220, lambda v: f"{v / 100.0:.2f}"),
-            ("r_gain", "RED GAIN", 40, 120, 100, lambda v: f"{v}%"),
-            ("g_gain", "GREEN GAIN", 40, 120, 82, lambda v: f"{v}%"),
-            ("b_gain", "BLUE GAIN", 40, 120, 88, lambda v: f"{v}%"),
+            ("gamma", "GAMMA", 100, 300, 220, lambda v: f"{v / 100.0:.2f}"),
+            ("r_gain", "RED CHANNEL", 40, 120, 100, lambda v: f"{v}%"),
+            ("g_gain", "GREEN CHANNEL", 40, 120, 82, lambda v: f"{v}%"),
+            ("b_gain", "BLUE CHANNEL", 40, 120, 88, lambda v: f"{v}%"),
             ("rgbw_blend", "RGBW WHITE BLEND", 0, 100, 65, lambda v: f"{v}%"),
-            ("white_warmth", "WHITE WARMTH", 0, 100, 50, lambda v: f"{100 - v}% Cool / {v}% Warm"),
+            ("white_warmth", "WHITE BALANCE", 0, 100, 50, lambda v: f"{100 - v}% Cool · {v}% Warm"),
         ]
 
         for key, title, lo, hi, default, fmt in specs:
             hdr = QHBoxLayout()
-            hdr.addWidget(QLabel(title, self))
+            hdr.addWidget(self._section_label(title))
             hdr.addStretch()
-            val_lbl = QLabel(fmt(default), self)
-            val_lbl.setStyleSheet("color: #89b4fa; font-weight: bold;")
+            val_lbl = self._value_label(fmt(default))
             hdr.addWidget(val_lbl)
-            cal_layout.addLayout(hdr)
+            cal_lay.addLayout(hdr)
 
             slider = QSlider(Qt.Horizontal, self)
             slider.setRange(lo, hi)
             slider.setValue(default)
             slider.valueChanged.connect(self.on_color_calibration_change)
-            cal_layout.addWidget(slider)
+            cal_lay.addWidget(slider)
 
             self.cal_sliders[key] = (slider, fmt)
             self.cal_labels[key] = val_lbl
 
+        reset_row = QHBoxLayout()
+        reset_row.addStretch()
         reset_btn = QPushButton("Reset Defaults", self)
         reset_btn.clicked.connect(self.reset_color_calibration)
-        cal_layout.addWidget(reset_btn)
+        reset_row.addWidget(reset_btn)
+        cal_lay.addLayout(reset_row)
+
         layout.addWidget(cal_card)
         layout.addStretch()
 
@@ -1299,35 +1298,25 @@ class WizCyberStudioQt(QMainWindow):
         self.on_color_calibration_change()
 
     def setup_tab_logs(self):
-        layout = QVBoxLayout(self.tab_logs)
-        layout.setContentsMargins(12, 12, 12, 12)
-
-        hdr_row = QHBoxLayout()
-        hdr_row.addWidget(QLabel("DIAGNOSTIC TELEMETRY LOGS", self))
-        hdr_row.addStretch()
-        clear_btn = QPushButton("Clear Logs", self)
+        clear_btn = QPushButton("Clear", self)
         clear_btn.clicked.connect(lambda: self.log_text.clear())
-        hdr_row.addWidget(clear_btn)
-        layout.addLayout(hdr_row)
+        layout = self._page_layout(self.tab_logs, "Telemetry Logs", clear_btn)
 
         self.log_text = QTextEdit(self)
         self.log_text.setReadOnly(True)
-        layout.addWidget(self.log_text)
+        layout.addWidget(self.log_text, 1)
 
     def setup_tray_icon(self):
-        """Create System Tray Icon with quick actions."""
         self.tray_icon = QSystemTrayIcon(self)
-        
-        # Create a clean pixmap icon
         icon_pixmap = QPixmap(32, 32)
         icon_pixmap.fill(Qt.transparent)
         p = QPainter(icon_pixmap)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor("#89b4fa"))
+        p.setBrush(QColor("#0a84ff"))
         p.setPen(Qt.NoPen)
         p.drawEllipse(2, 2, 28, 28)
-        p.setPen(QColor("#11111b"))
-        p.setFont(QFont("Segoe UI", 12, QFont.Bold))
+        p.setPen(QColor("#ffffff"))
+        p.setFont(QFont(UI_FONT, 12, QFont.Bold))
         p.drawText(icon_pixmap.rect(), Qt.AlignCenter, "W")
         p.end()
 
@@ -1363,14 +1352,14 @@ class WizCyberStudioQt(QMainWindow):
 
     def start_network_discovery(self):
         self.scan_btn.setEnabled(False)
-        self.scan_btn.setText("Scanning...")
+        self.scan_btn.setText("...")
         self.status_badge.setText("SCANNING...")
         self.log_status("Scanning local network for WiZ bulbs...")
         self.discovery_worker.start()
 
     def on_discovery_results(self, ips: list):
         self.scan_btn.setEnabled(True)
-        self.scan_btn.setText("🔍 Scan")
+        self.scan_btn.setText("Scan")
 
         if ips:
             self.bulb_combo.blockSignals(True)
@@ -1378,11 +1367,11 @@ class WizCyberStudioQt(QMainWindow):
             for ip in ips:
                 self.bulb_combo.addItem(ip)
             self.bulb_combo.blockSignals(False)
-            self.log_status(f"Discovered {len(ips)} WiZ bulb(s): {', '.join(ips)}")
+            self.log_status(f"Discovered {len(ips)} bulb(s): {', '.join(ips)}")
             self.on_bulb_ip_changed(ips[0])
         else:
-            self.log_status("No WiZ bulbs discovered. You can enter the IP manually.")
-            self.status_badge.setText(f"ONLINE | {self.bulb_ip}")
+            self.log_status("No bulbs discovered via broadcast; enter IP manually.")
+            self.status_badge.setText(f"ONLINE · {self.bulb_ip}")
 
     def on_bulb_ip_changed(self, new_ip_text: str):
         ip_clean = new_ip_text.strip()
@@ -1391,18 +1380,17 @@ class WizCyberStudioQt(QMainWindow):
             if ip_obj.version != 4:
                 return
             self.bulb_ip = str(ip_obj)
-            self.setWindowTitle(f"WiZ CyberStudio Hub - {self.bulb_ip}")
-            self.status_badge.setText(f"CONNECTING | {self.bulb_ip}")
-            
-            # Switch components
+            self.setWindowTitle(f"WiZ Studio — {self.bulb_ip}")
+            self.status_badge.setText(f"CONNECTING · {self.bulb_ip}")
+
             self.worker.switch_bulb(self.bulb_ip)
             self.screen_sync.set_bulb_ip(self.bulb_ip)
             self.music_sync.set_bulb_ip(self.bulb_ip)
             self.alerts.set_bulb_ip(self.bulb_ip)
             self.valorant_engine.set_bulb_ip(self.bulb_ip)
-            
+
             self.command_queue.put(('get_state', {}))
-            self.log_status(f"Target WiZ bulb switched to: {self.bulb_ip}")
+            self.log_status(f"Target bulb -> {self.bulb_ip}")
         except Exception:
             pass
 
@@ -1410,21 +1398,18 @@ class WizCyberStudioQt(QMainWindow):
         self.active_spatial = region_id
         self.screen_sync.set_capture_region(region_id)
         self.update_spatial_ui()
-        self.log_status(f"Bulb spatially anchored to: {region_id.upper()}")
+        self.log_status(f"Capture zone -> {region_id.upper()}")
 
     def update_spatial_ui(self):
         for k, btn in self.spatial_btns.items():
-            if k == self.active_spatial:
-                btn.setStyleSheet("background-color: #f9e2af; color: #11111b; border-radius: 16px; font-weight: bold; border: 2px solid #ffffff;")
-            else:
-                btn.setStyleSheet("background-color: #313244; color: #a6adc8; border-radius: 16px; font-weight: bold;")
+            btn.setChecked(k == self.active_spatial)
 
     def on_latency_knob_change(self, fps_val: int):
         self.latency_fps_val = fps_val
         sec = 1.0 / fps_val
         ms_val = round(sec * 1000.0)
         text = f"{fps_val} FPS ({ms_val} ms)"
-        
+
         if hasattr(self, 'latency_lbl'):
             self.latency_lbl.setText(text)
             self.latency_slider.blockSignals(True)
@@ -1440,10 +1425,9 @@ class WizCyberStudioQt(QMainWindow):
         self.screen_sync.set_interval(sec)
         self.music_sync.set_interval(sec)
 
-    def sync_brightness_from_slider(self, val: int):
+    def _apply_brightness_ui(self, val: int):
+        val = max(0, min(100, int(val)))
         self.brightness_val = val
-        
-        # Synchronize all sliders and labels across all tabs
         for slider, lbl in [
             (getattr(self, 'bright_slider_1', None), getattr(self, 'bright_lbl_1', None)),
             (getattr(self, 'bright_slider_2', None), getattr(self, 'bright_lbl_2', None)),
@@ -1460,40 +1444,43 @@ class WizCyberStudioQt(QMainWindow):
         self.screen_sync.set_brightness(val)
         self.music_sync.set_brightness(val)
         self.valorant_engine.set_brightness(val)
-        self.debounce('bright', self.dispatch_brightness, val)
+
+    def sync_brightness_from_slider(self, val: int):
+        self._apply_brightness_ui(val)
+        self.debounce('bright', self.dispatch_brightness, self.brightness_val)
 
     def on_alerts_toggle(self, checked: bool):
-        if hasattr(self, 'alerts_chk'):
-            self.alerts_chk.blockSignals(True)
-            self.alerts_chk.setChecked(checked)
-            self.alerts_chk.blockSignals(False)
-        if hasattr(self, 'alerts_chk_music'):
-            self.alerts_chk_music.blockSignals(True)
-            self.alerts_chk_music.setChecked(checked)
-            self.alerts_chk_music.blockSignals(False)
+        for attr in ('alerts_chk', 'alerts_chk_music'):
+            chk = getattr(self, attr, None)
+            if chk:
+                chk.blockSignals(True)
+                chk.setChecked(checked)
+                chk.blockSignals(False)
 
     def handle_gui_signal(self, action: str, data: object):
         if action == 'log':
             self.log_status(str(data))
         elif action == 'status_bar':
-            self.status_badge.setText(str(data))
+            txt = str(data)
+            self.status_badge.setText(txt)
+            col = "#30d158" if txt.startswith("ONLINE") else "#ff9f0a"
+            self.status_badge.setStyleSheet(f"color: {col}; font-family: '{MONO_FONT}', monospace; font-size: 11px; font-weight: 600;")
         elif action == 'state_update':
             self.update_ui_state(dict(data))
 
     def get_selected_preset_key(self) -> str:
         if self.radio_high.isChecked():
             return "high"
-        elif self.radio_low.isChecked():
+        if self.radio_low.isChecked():
             return "low"
         return "default"
 
     def get_selected_source_key(self) -> str:
-        if self.radio_mic.isChecked():
-            return "mic"
-        return "system"
+        return "mic" if self.radio_mic.isChecked() else "system"
 
     def on_screen_sync_toggle(self, checked: bool):
         if checked:
+            self._set_power_btn_ui(True)
             if self.music_chk.isChecked():
                 self.music_chk.setChecked(False)
                 self.music_sync.stop()
@@ -1505,13 +1492,14 @@ class WizCyberStudioQt(QMainWindow):
             self.screen_sync.set_brightness(self.brightness_val)
             self.screen_sync.set_interval(1.0 / self.latency_fps_val)
             self.screen_sync.start()
-            self.log_status(f"Screen Ambilight Started [{preset.upper()} Preset | {self.latency_fps_val} FPS]")
+            self.log_status(f"Screen Match ON [{preset.upper()} · {self.latency_fps_val} FPS]")
         else:
             self.screen_sync.stop()
-            self.log_status("Screen Ambilight Stopped")
+            self.log_status("Screen Match OFF")
 
     def on_music_sync_toggle(self, checked: bool):
         if checked:
+            self._set_power_btn_ui(True)
             if self.screen_chk.isChecked():
                 self.screen_chk.setChecked(False)
                 self.screen_sync.stop()
@@ -1525,13 +1513,14 @@ class WizCyberStudioQt(QMainWindow):
             self.music_sync.set_brightness(self.brightness_val)
             self.music_sync.set_interval(1.0 / self.latency_fps_val)
             self.music_sync.start()
-            self.log_status(f"Music Sync Started [{src.upper()} | {preset.upper()} | {self.latency_fps_val} FPS]")
+            self.log_status(f"Music Sync ON [{src.upper()} · {preset.upper()} · {self.latency_fps_val} FPS]")
         else:
             self.music_sync.stop()
-            self.log_status("Music Sync Stopped")
+            self.log_status("Music Sync OFF")
 
     def on_valorant_toggle(self, checked: bool):
         if checked:
+            self._set_power_btn_ui(True)
             if self.screen_chk.isChecked():
                 self.screen_chk.setChecked(False)
                 self.screen_sync.stop()
@@ -1543,27 +1532,26 @@ class WizCyberStudioQt(QMainWindow):
             self.valorant_engine.set_agent(agent)
             self.valorant_engine.set_brightness(self.brightness_val)
             self.valorant_engine.start()
-            self.log_status(f"Valorant Engine Started [Agent: {agent} | IP: {self.bulb_ip}]")
+            self.log_status(f"Valorant Engine ON [{agent}]")
         else:
             self.valorant_engine.stop()
-            self.log_status("Valorant Engine Stopped")
+            self.log_status("Valorant Engine OFF")
 
     def on_valo_agent_changed(self, agent_name: str):
         self.valorant_engine.set_agent(agent_name)
-        self.log_status(f"Valorant Agent Profile: {agent_name}")
+        self.log_status(f"Valorant Agent -> {agent_name}")
 
     def on_valo_preset_changed(self, index: int):
         preset_key = self.valo_preset_combo.currentData()
         if preset_key:
             self.valorant_engine.set_preset(preset_key)
-            self.log_status(f"Valorant Mode: {preset_key.upper()}")
+            self.log_status(f"Valorant Mode -> {preset_key.upper()}")
 
     def on_valo_calibrate_clicked(self):
-        success = self.valorant_engine.auto_calibrate_display()
-        if success:
-            self.log_status(f"Calibrated Viewport: {self.valorant_engine.vp_width}x{self.valorant_engine.vp_height} on {self.valorant_engine.screen_width}x{self.valorant_engine.screen_height}")
+        if self.valorant_engine.auto_calibrate_display():
+            self.log_status(f"Viewport calibrated: {self.valorant_engine.vp_width}x{self.valorant_engine.vp_height}")
         else:
-            self.log_status("Calibration completed with default parameters.")
+            self.log_status("Calibration completed with defaults.")
 
     def on_audio_source_change(self):
         src = self.get_selected_source_key()
@@ -1571,34 +1559,31 @@ class WizCyberStudioQt(QMainWindow):
         if self.music_chk.isChecked():
             self.music_sync.stop()
             self.music_sync.start()
-        self.log_status(f"Audio Source: {src.upper()}")
+        self.log_status(f"Audio Source -> {src.upper()}")
 
     def on_strobe_preset_change(self):
         preset = self.get_selected_preset_key()
         self.screen_sync.set_preset(preset)
         self.music_sync.set_preset(preset)
-        self.log_status(f"Strobing Preset: {preset.upper()}")
+        self.log_status(f"Intensity -> {preset.upper()}")
 
     def on_theme_select(self, theme_key: str):
         for k, btn in self.theme_btns.items():
             btn.setChecked(k == theme_key)
         self.music_sync.set_theme(theme_key)
-        self.log_status(f"Color Theme: {theme_key.upper()}")
+        self.log_status(f"Theme -> {theme_key.upper()}")
 
     def trigger_test_alert(self):
-        is_enabled = self.alerts_chk.isChecked() if hasattr(self, 'alerts_chk') else True
-        if not is_enabled:
-            self.log_status("Alert Overlay is disabled.")
+        if hasattr(self, 'alerts_chk') and not self.alerts_chk.isChecked():
+            self.log_status("Notification Flash Alerts disabled.")
             return
-
         active_syncs = []
         if self.screen_chk.isChecked():
             active_syncs.append(self.screen_sync)
         if self.music_chk.isChecked():
             active_syncs.append(self.music_sync)
-
         preset = self.get_selected_preset_key()
-        self.log_status(f"Triggering Flash Alert [{preset.upper()} Pattern]...")
+        self.log_status(f"Flash Alert [{preset.upper()}]")
         self.alerts.trigger_alert_async(preset=preset, active_sync_objects=active_syncs)
 
     def apply_spectrum_rgb(self, r: int, g: int, b: int):
@@ -1610,15 +1595,16 @@ class WizCyberStudioQt(QMainWindow):
 
     def update_swatch(self):
         if not self.power_state:
-            hex_color = "#2b2d42"
+            hex_color = "#2c2c2e"
         elif self.mode_is_rgb:
             r, g, b = self.rgb_val
             hex_color = f"#{r:02x}{g:02x}{b:02x}"
         else:
             r, g, b = kelvin_to_rgb(self.color_temp_val)
             hex_color = f"#{r:02x}{g:02x}{b:02x}"
-
-        self.swatch_box.setStyleSheet(f"background-color: {hex_color}; border: 2px solid #89b4fa; border-radius: 6px;")
+        self.swatch_box.setStyleSheet(
+            f"background-color: {hex_color}; border: 1px solid rgba(255,255,255,0.22); border-radius: 9px;"
+        )
 
     def log_status(self, message: str):
         self.log_text.append(message)
@@ -1632,12 +1618,38 @@ class WizCyberStudioQt(QMainWindow):
         timer.start(100)
         self.debounce_timers[key] = timer
 
-    def toggle_power(self, checked: bool = False):
-        self.power_state = not self.power_state
+    def _set_power_btn_ui(self, is_on: bool):
+        self.power_state = bool(is_on)
+        self.power_btn.setText("Power ON" if self.power_state else "Power OFF")
+        self.power_btn.setObjectName("PowerOnBtn" if self.power_state else "PowerOffBtn")
+        self.style().unpolish(self.power_btn)
+        self.style().polish(self.power_btn)
+        self.update_swatch()
 
-        if self.power_state:
-            self.power_btn.setText("🔌 POWER: ON")
-            self.power_btn.setObjectName("PowerOnBtn")
+    def _cancel_pending_commands(self):
+        for t in self.debounce_timers.values():
+            t.stop()
+        self.debounce_timers.clear()
+
+        kept = []
+        while True:
+            try:
+                item = self.command_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None or item[0] == 'switch_bulb':
+                kept.append(item)
+            self.command_queue.task_done()
+        for item in kept:
+            self.command_queue.put(item)
+
+    def toggle_power(self, checked: bool = False):
+        self._cancel_pending_commands()
+        self._ignore_polls_until = time.monotonic() + 2.5
+        target_on = not self.power_state
+
+        if target_on:
+            self._set_power_btn_ui(True)
             self.command_queue.put(('turn_on', {
                 'brightness': self.brightness_val,
                 'colortemp': None if self.mode_is_rgb else self.color_temp_val,
@@ -1654,17 +1666,13 @@ class WizCyberStudioQt(QMainWindow):
             self.screen_sync.stop()
             self.valorant_engine.stop()
 
-            self.power_btn.setText("🔌 POWER: OFF")
-            self.power_btn.setObjectName("PowerOffBtn")
+            self._set_power_btn_ui(False)
             self.command_queue.put(('turn_off', {}))
-
-        self.style().unpolish(self.power_btn)
-        self.style().polish(self.power_btn)
-        self.update_swatch()
 
     def dispatch_brightness(self, value):
         self.brightness_val = value
         if self.power_state:
+            self._ignore_polls_until = time.monotonic() + 1.5
             self.command_queue.put(('set_brightness', {'brightness': value}))
         self.update_swatch()
 
@@ -1673,6 +1681,7 @@ class WizCyberStudioQt(QMainWindow):
         self.color_temp_val = value
         self.temp_lbl.setText(f"{value}K")
         if self.power_state:
+            self._ignore_polls_until = time.monotonic() + 1.5
             self.command_queue.put(('set_colortemp', {'colortemp': value, 'brightness': self.brightness_val}))
         self.update_swatch()
 
@@ -1680,21 +1689,24 @@ class WizCyberStudioQt(QMainWindow):
         self.mode_is_rgb = True
         r, g, b = self.rgb_val
         if self.power_state:
+            self._ignore_polls_until = time.monotonic() + 1.5
             self.command_queue.put(('set_rgb', {'rgb': (r, g, b), 'brightness': self.brightness_val}))
         self.update_swatch()
 
     def open_color_picker(self):
-        initial = QColor(*self.rgb_val)
-        color = QColorDialog.getColor(initial, self, "Choose WiZ Light Color")
+        color = QColorDialog.getColor(QColor(*self.rgb_val), self, "Choose Light Color")
         if color.isValid():
             self.apply_rgb_preset(color.red(), color.green(), color.blue())
 
     def apply_temp_preset(self, temp: int):
         self.mode_is_rgb = False
         self.color_temp_val = temp
+        self.temp_slider.blockSignals(True)
         self.temp_slider.setValue(temp)
+        self.temp_slider.blockSignals(False)
         self.temp_lbl.setText(f"{temp}K")
         if self.power_state:
+            self._ignore_polls_until = time.monotonic() + 1.5
             self.command_queue.put(('set_colortemp', {'colortemp': temp, 'brightness': self.brightness_val}))
         self.update_swatch()
 
@@ -1702,24 +1714,25 @@ class WizCyberStudioQt(QMainWindow):
         self.mode_is_rgb = True
         self.rgb_val = (r, g, b)
         if self.power_state:
+            self._ignore_polls_until = time.monotonic() + 1.5
             self.command_queue.put(('set_rgb', {'rgb': (r, g, b), 'brightness': self.brightness_val}))
         self.update_swatch()
 
     def update_ui_state(self, state: dict):
+        if time.monotonic() < self._ignore_polls_until:
+            return
+
         if state.get('state') is not None:
-            self.power_state = state['state']
-            self.power_btn.setText("🔌 POWER: ON" if self.power_state else "🔌 POWER: OFF")
-            self.power_btn.setObjectName("PowerOnBtn" if self.power_state else "PowerOffBtn")
-            self.style().unpolish(self.power_btn)
-            self.style().polish(self.power_btn)
+            self._set_power_btn_ui(state['state'])
 
         if state.get('brightness') is not None:
-            self.brightness_val = state['brightness']
-            self.sync_brightness_from_slider(self.brightness_val)
+            self._apply_brightness_ui(state['brightness'])
 
         if state.get('color_temp') is not None and not self.mode_is_rgb:
             self.color_temp_val = state['color_temp']
+            self.temp_slider.blockSignals(True)
             self.temp_slider.setValue(self.color_temp_val)
+            self.temp_slider.blockSignals(False)
             self.temp_lbl.setText(f"{self.color_temp_val}K")
 
         if state.get('rgb') is not None:
@@ -1728,10 +1741,12 @@ class WizCyberStudioQt(QMainWindow):
         self.update_swatch()
 
     def schedule_periodic_state_poll(self):
+        if time.monotonic() < self._ignore_polls_until:
+            return
         if self.power_state and not self.screen_chk.isChecked() and not self.music_chk.isChecked():
             self.command_queue.put(('get_state', {}))
 
-    def force_exit(self):
+    def _shutdown_workers(self):
         self.screen_sync.stop()
         self.music_sync.stop()
         self.valorant_engine.stop()
@@ -1742,25 +1757,22 @@ class WizCyberStudioQt(QMainWindow):
             self.worker.running = False
             self.command_queue.put(None)
             self.worker.wait(400)
+
+    def force_exit(self):
+        self._shutdown_workers()
         QApplication.quit()
 
     def closeEvent(self, event):
-        self.screen_sync.stop()
-        self.music_sync.stop()
-        self.valorant_engine.stop()
-        if hasattr(self, 'discovery_worker') and self.discovery_worker.isRunning():
-            self.discovery_worker.quit()
-            self.discovery_worker.wait(300)
-        if hasattr(self, 'worker') and self.worker.isRunning():
-            self.worker.running = False
-            self.command_queue.put(None)
-            self.worker.wait(400)
+        self._shutdown_workers()
         event.accept()
 
 
 def main():
     bulb_ip = sys.argv[1] if len(sys.argv) > 1 else None
+    ensure_desktop_integration()
     app = QApplication(sys.argv)
+    app.setApplicationName("wiz-studio")
+    app.setDesktopFileName("wiz-studio")
     window = WizCyberStudioQt(bulb_ip)
     window.show()
     sys.exit(app.exec())

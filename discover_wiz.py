@@ -168,7 +168,12 @@ async def discover_bulbs():
             state = bulb_obj.state
             if state is not None:
                 is_on = state.get_state() if hasattr(state, 'get_state') else bool(state)
-                brightness = state.get_brightness() if hasattr(state, 'get_brightness') else getattr(state, 'brightness', None)
+                pilot_res = getattr(state, 'pilotResult', None) or {}
+                if 'dimming' in pilot_res and pilot_res['dimming'] is not None:
+                    brightness = max(0, min(100, int(pilot_res['dimming'])))
+                else:
+                    raw_b = state.get_brightness() if hasattr(state, 'get_brightness') else None
+                    brightness = max(0, min(100, round(raw_b * 100 / 255))) if raw_b is not None else None
                 color_temp = state.get_colortemp() if hasattr(state, 'get_colortemp') else getattr(state, 'color_temp', None)
                 rgb = state.get_rgb() if hasattr(state, 'get_rgb') else getattr(state, 'rgb', None)
                 
@@ -188,7 +193,7 @@ async def discover_bulbs():
     return bulbs
 
 
-if __name__ == "__main__":
+def main():
     try:
         bulbs = asyncio.run(discover_bulbs())
         if bulbs:
@@ -200,3 +205,7 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"\nDiscovery error: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

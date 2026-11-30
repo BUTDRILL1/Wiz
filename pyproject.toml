@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wiz-studio"
+version = "1.0.1"
+description = "Cross-platform WiZ smart bulb GUI & CLI controller with beat-predictive strobe, screen ambilight, and LED color calibration"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Amil (@BUTDRILL1)" }]
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+]
+dependencies = [
+    "PySide6-Essentials",
+    "pywizlight",
+    "numpy",
+    "mss",
+    "sounddevice",
+    "PyAudioWPatch; sys_platform == 'win32' and platform_machine != 'ARM64'",
+]
+
+[project.urls]
+Homepage = "https://github.com/BUTDRILL1/Wiz"
+Repository = "https://github.com/BUTDRILL1/Wiz"
+
+[project.scripts]
+wiz-control = "wiz_control:main"
+wiz-discover = "discover_wiz:main"
+wiz-install-app = "wiz_app_shortcut:main"
+
+[project.gui-scripts]
+wiz-gui = "wiz_gui:main"
+
+[tool.setuptools]
+py-modules = [
+    "wiz_gui",
+    "wiz_control",
+    "discover_wiz",
+    "wiz_app_shortcut",
+    "wiz_music_sync",
+    "wiz_screen_sync",
+    "wiz_color",
+    "wiz_onset",
+    "wiz_tempo",
+    "wiz_strobe",
+    "wiz_alerts",
+    "wiz_valorant",
+]

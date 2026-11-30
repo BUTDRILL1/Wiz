@@ -12,6 +12,8 @@ from typing import Dict, Any, Optional, Tuple
 from pywizlight import wizlight, PilotBuilder
 from pywizlight.utils import percent_to_hex
 
+from wiz_color import color_corrector
+
 
 class WizBulbController:
     """Production controller class for managing a WiZ LED light bulb."""
@@ -100,7 +102,13 @@ class WizBulbController:
         if not (0 <= brightness <= 100):
             raise ValueError("Brightness must be between 0 and 100.")
         brightness_hex = percent_to_hex(brightness)
-        await asyncio.wait_for(self.bulb.turn_on(PilotBuilder(rgb=(r, g, b), brightness=brightness_hex)), timeout=self.timeout)
+        r_o, g_o, b_o, c_o, w_o = color_corrector.map_rgb(r, g, b)
+        pilot = (
+            PilotBuilder(rgbww=(r_o, g_o, b_o, c_o, w_o), brightness=brightness_hex)
+            if (c_o > 0 or w_o > 0)
+            else PilotBuilder(rgb=(r_o, g_o, b_o), brightness=brightness_hex)
+        )
+        await asyncio.wait_for(self.bulb.turn_on(pilot), timeout=self.timeout)
 
     async def get_state(self) -> Dict[str, Any]:
         """
@@ -115,7 +123,12 @@ class WizBulbController:
             return {'ip': self.bulb_ip, 'state': False, 'brightness': None, 'color_temp': None, 'rgb': None}
 
         is_on = state.get_state() if hasattr(state, 'get_state') else bool(state)
-        brightness = state.get_brightness() if hasattr(state, 'get_brightness') else getattr(state, 'brightness', None)
+        pilot_res = getattr(state, 'pilotResult', None) or {}
+        if 'dimming' in pilot_res and pilot_res['dimming'] is not None:
+            brightness = max(0, min(100, int(pilot_res['dimming'])))
+        else:
+            raw_b = state.get_brightness() if hasattr(state, 'get_brightness') else None
+            brightness = max(0, min(100, round(raw_b * 100 / 255))) if raw_b is not None else None
         color_temp = state.get_colortemp() if hasattr(state, 'get_colortemp') else getattr(state, 'color_temp', None)
         rgb = state.get_rgb() if hasattr(state, 'get_rgb') else getattr(state, 'rgb', None)
 

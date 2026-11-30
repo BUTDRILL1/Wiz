@@ -28,7 +28,10 @@ except ImportError:
         pyaudio = None
         HAS_WASAPI = False
 
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except (ImportError, OSError):
+    sd = None
 
 from wiz_color import color_corrector
 from wiz_onset import MultiBandOnsetDetector
@@ -732,6 +735,9 @@ class WizMusicSync:
 
     def _run_sounddevice_system(self):
         """macOS/Linux system audio loopback capture (auto-detects Background Music or BlackHole)."""
+        if sd is None:
+            logger.error("SoundDevice/PortAudio unavailable on this system; install portaudio or pipewire-pulse (parec).")
+            return
         target_device = None
         try:
             devices = sd.query_devices()
@@ -753,6 +759,9 @@ class WizMusicSync:
         self._run_sounddevice_stream(device_index=None)
 
     def _run_sounddevice_stream(self, device_index: Optional[int] = None):
+        if sd is None:
+            logger.error("SoundDevice/PortAudio unavailable on this system.")
+            return
         self._vol_scale = 4.0
         chunks = collections.deque(maxlen=32)
         lock = threading.Lock()
