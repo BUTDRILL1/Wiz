@@ -11,67 +11,131 @@ import sys
 from pywizlight import wizlight, discovery
 
 
-def get_local_broadcast_addresses():
-    """
-    Dynamically detect local IPv4 broadcast addresses across all active network interfaces,
-    using RFC 919 standard broadcast discovery.
-    """
-    broadcasts = []
-    
-    # 1. Probe primary route interface
+def _get_local_ips() -> list:
+    """Collect all non-loopback, non-link-local IPv4 addresses on this host."""
+    ips = []
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
         local_ip = s.getsockname()[0]
         s.close()
-        if local_ip and not local_ip.startswith("127."):
-            ip_obj = ipaddress.IPv4Interface(f"{local_ip}/255.255.255.0")
-            b_addr = str(ip_obj.network.broadcast_address)
+        if local_ip and not local_ip.startswith("127.") and not local_ip.startswith("169.254."):
+            ips.append(local_ip)
+    except Exception:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+
+    return ips
+
+
+def get_local_broadcast_addresses():
+    """
+    Dynamically detect local IPv4 broadcast addresses across all active network interfaces,
+    using RFC 919 standard broadcast discovery.
+    """
+    broadcasts = ["255.255.255.255"]
+    for ip in _get_local_ips():
+        try:
+            b_addr = str(ipaddress.IPv4Interface(f"{ip}/255.255.255.0").network.broadcast_address)
             if b_addr not in broadcasts:
                 broadcasts.append(b_addr)
-    except Exception:
-        pass
-
-    # 2. Probe all local host interface IPs
-    try:
-        hostname = socket.gethostname()
-        for ip in socket.gethostbyname_ex(hostname)[2]:
-            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
-                ip_obj = ipaddress.IPv4Interface(f"{ip}/255.255.255.0")
-                b_addr = str(ip_obj.network.broadcast_address)
-                if b_addr not in broadcasts:
-                    broadcasts.append(b_addr)
-    except Exception:
-        pass
-
-    # 3. Standard universal limited broadcast (RFC 919)
-    if "255.255.255.255" not in broadcasts:
-        broadcasts.append("255.255.255.255")
-        
+        except Exception:
+            pass
     return broadcasts
+
+
+def _udp_broadcast_scan(wait_time: float = 1.0) -> list:
+    """
+    Send fast WiZ UDP getPilot broadcasts from every local IPv4 interface (plus 0.0.0.0)
+    so multi-homed Windows/Linux hosts (VPN/WSL/Docker) always reach the Wi-Fi LAN.
+    """
+    import json
+    import time
+
+    payload = json.dumps({"method": "getPilot", "params": {}}).encode("utf-8")
+    broadcasts = get_local_broadcast_addresses()
+    bind_ips = _get_local_ips() + ["0.0.0.0"]
+
+    sockets = []
+    for bip in bind_ips:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setblocking(False)
+            sock.bind((bip, 0))
+            sockets.append(sock)
+        except Exception:
+            pass
+
+    if not sockets:
+        return []
+
+    seen_ips = set()
+    deadline = time.monotonic() + max(0.8, wait_time)
+    next_burst = 0.0
+
+    try:
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= next_burst:
+                for sock in sockets:
+                    for b_addr in broadcasts:
+                        try:
+                            sock.sendto(payload, (b_addr, 38899))
+                        except Exception:
+                            pass
+                next_burst = now + 0.25
+
+            for sock in sockets:
+                while True:
+                    try:
+                        data, (ip, _) = sock.recvfrom(4096)
+                        msg = json.loads(data.decode("utf-8"))
+                        if isinstance(msg, dict) and "result" in msg:
+                            seen_ips.add(ip)
+                    except BlockingIOError:
+                        break
+                    except Exception:
+                        break
+            time.sleep(0.03)
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    return sorted(seen_ips)
 
 
 async def discover_bulbs_list(wait_time: float = 1.0) -> list:
     """
-    Fast programmatic discovery helper. Returns discovered bulbs in ~1s.
+    Fast programmatic discovery helper. Probes all local interfaces in parallel via UDP,
+    with pywizlight fallback.
     """
+    ips = await asyncio.to_thread(_udp_broadcast_scan, wait_time)
+    if ips:
+        return [wizlight(ip) for ip in ips]
+
     seen_ips = set()
     unique_bulbs = []
-    
-    broadcast_addresses = get_local_broadcast_addresses()
-    for broadcast in broadcast_addresses:
+    for broadcast in get_local_broadcast_addresses():
         try:
             found = await asyncio.wait_for(
                 discovery.discover_lights(broadcast_space=broadcast, wait_time=int(max(1, wait_time))),
-                timeout=wait_time + 0.5
+                timeout=wait_time + 1.0
             )
-            if found:
-                for b in found:
-                    if b.ip not in seen_ips:
-                        seen_ips.add(b.ip)
-                        unique_bulbs.append(b)
-                if unique_bulbs:
-                    return unique_bulbs
+            for b in found or []:
+                if b.ip not in seen_ips:
+                    seen_ips.add(b.ip)
+                    unique_bulbs.append(b)
         except Exception:
             continue
     return unique_bulbs

@@ -30,6 +30,7 @@ from pywizlight import wizlight, PilotBuilder
 from pywizlight.utils import percent_to_hex
 
 from discover_wiz import discover_bulbs_list
+from wiz_color import color_corrector
 from wiz_screen_sync import WizScreenSync
 from wiz_music_sync import WizMusicSync
 from wiz_alerts import WizNotificationAlerts
@@ -96,8 +97,8 @@ class QtNetworkWorker(QThread):
 
     def switch_bulb(self, new_ip: str):
         self.bulb_ip = new_ip
-        if self.bulb:
-            self.bulb = wizlight(new_ip)
+        if self.loop is not None:
+            self.command_queue.put(('switch_bulb', {'ip': new_ip}))
 
     def run(self):
         self.loop = asyncio.new_event_loop()
@@ -122,8 +123,19 @@ class QtNetworkWorker(QThread):
 
         self.loop.close()
 
+    @staticmethod
+    def _build_rgb_pilot(rgb: Tuple[int, int, int], b_hex: int) -> PilotBuilder:
+        r_o, g_o, b_o, c_o, w_o = color_corrector.map_rgb(*rgb)
+        if c_o > 0 or w_o > 0:
+            return PilotBuilder(rgbww=(r_o, g_o, b_o, c_o, w_o), brightness=b_hex)
+        return PilotBuilder(rgb=(r_o, g_o, b_o), brightness=b_hex)
+
     async def _process_command(self, cmd_type: str, kwargs: dict):
         try:
+            if cmd_type == 'switch_bulb':
+                self.bulb_ip = kwargs.get('ip', self.bulb_ip)
+                self.bulb = wizlight(self.bulb_ip)
+                return
             if cmd_type == 'turn_on':
                 brightness = kwargs.get('brightness', 100)
                 b_hex = percent_to_hex(brightness)
@@ -131,7 +143,7 @@ class QtNetworkWorker(QThread):
                 rgb = kwargs.get('rgb')
                 
                 if rgb:
-                    pilot = PilotBuilder(rgb=rgb, brightness=b_hex)
+                    pilot = self._build_rgb_pilot(rgb, b_hex)
                 elif colortemp:
                     pilot = PilotBuilder(colortemp=colortemp, brightness=b_hex)
                 else:
@@ -165,7 +177,7 @@ class QtNetworkWorker(QThread):
                 rgb = kwargs.get('rgb', (255, 255, 255))
                 bright = kwargs.get('brightness', 100)
                 b_hex = percent_to_hex(bright)
-                await asyncio.wait_for(self.bulb.turn_on(PilotBuilder(rgb=rgb, brightness=b_hex)), timeout=3.0)
+                await asyncio.wait_for(self.bulb.turn_on(self._build_rgb_pilot(rgb, b_hex)), timeout=3.0)
                 self.gui_signal.emit('log', f"RGB Color set to {rgb}")
                 await self._execute_get_state()
 
@@ -510,7 +522,7 @@ class WizCyberStudioQt(QMainWindow):
 
         self.power_state = True
         self.brightness_val = 100
-        self.latency_ms_val = 20
+        self.latency_fps_val = 50
         self.color_temp_val = 4000
         self.rgb_val = (255, 255, 255)
         self.mode_is_rgb = False
@@ -726,18 +738,21 @@ class WizCyberStudioQt(QMainWindow):
         self.tab_music = QWidget()
         self.tab_screen = QWidget()
         self.tab_valorant = QWidget()
+        self.tab_advanced = QWidget()
         self.tab_logs = QWidget()
 
         self.tabs.addTab(self.tab_controls, "STUDIO CONTROLS")
         self.tabs.addTab(self.tab_music, "MUSIC BEAT SYNC")
         self.tabs.addTab(self.tab_screen, "SCREEN MATCH")
         self.tabs.addTab(self.tab_valorant, "VALORANT")
+        self.tabs.addTab(self.tab_advanced, "ADVANCED")
         self.tabs.addTab(self.tab_logs, "TELEMETRY")
 
         self.setup_tab_controls()
         self.setup_tab_music()
         self.setup_tab_screen()
         self.setup_tab_valorant()
+        self.setup_tab_advanced()
         self.setup_tab_logs()
 
     def setup_tab_controls(self):
@@ -918,7 +933,7 @@ class WizCyberStudioQt(QMainWindow):
         theme_layout.addWidget(QLabel("COLOR THEME", self))
 
         theme_row = QHBoxLayout()
-        themes = [("Rainbow", "rainbow"), ("Club", "club"), ("Fire", "fire"), ("Ocean", "ocean"), ("Sesh", "sesh")]
+        themes = [("Rainbow", "rainbow"), ("Club", "club"), ("Strobe", "strobe"), ("Fire", "fire"), ("Ocean", "ocean"), ("Sesh", "sesh")]
         self.theme_btns = {}
         for label, key in themes:
             btn = QPushButton(label, self)
@@ -940,14 +955,14 @@ class WizCyberStudioQt(QMainWindow):
         l_hdr = QHBoxLayout()
         l_hdr.addWidget(QLabel("⚡ LATENCY KNOB", self))
         l_hdr.addStretch()
-        self.latency_lbl_music = QLabel("20 ms (50 FPS)", self)
+        self.latency_lbl_music = QLabel("50 FPS (20 ms)", self)
         self.latency_lbl_music.setStyleSheet("color: #a6e3a1; font-weight: bold;")
         l_hdr.addWidget(self.latency_lbl_music)
         shared_layout.addLayout(l_hdr)
 
         self.latency_slider_music = QSlider(Qt.Horizontal, self)
-        self.latency_slider_music.setRange(10, 250)
-        self.latency_slider_music.setValue(20)
+        self.latency_slider_music.setRange(4, 100)
+        self.latency_slider_music.setValue(50)
         self.latency_slider_music.valueChanged.connect(self.on_latency_knob_change)
         shared_layout.addWidget(self.latency_slider_music)
 
@@ -1038,14 +1053,14 @@ class WizCyberStudioQt(QMainWindow):
         l_hdr = QHBoxLayout()
         l_hdr.addWidget(QLabel("⚡ LATENCY KNOB", self))
         l_hdr.addStretch()
-        self.latency_lbl = QLabel("20 ms (50 FPS)", self)
+        self.latency_lbl = QLabel("50 FPS (20 ms)", self)
         self.latency_lbl.setStyleSheet("color: #a6e3a1; font-weight: bold;")
         l_hdr.addWidget(self.latency_lbl)
         shared_layout.addLayout(l_hdr)
 
         self.latency_slider = QSlider(Qt.Horizontal, self)
-        self.latency_slider.setRange(10, 250)
-        self.latency_slider.setValue(20)
+        self.latency_slider.setRange(4, 100)
+        self.latency_slider.setValue(50)
         self.latency_slider.valueChanged.connect(self.on_latency_knob_change)
         shared_layout.addWidget(self.latency_slider)
 
@@ -1197,6 +1212,92 @@ class WizCyberStudioQt(QMainWindow):
         layout.addWidget(config_card)
         layout.addStretch()
 
+    def setup_tab_advanced(self):
+        layout = QVBoxLayout(self.tab_advanced)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        self.cal_enable_chk = QCheckBox("ENABLE WIZ LED COLOR CORRECTION", self)
+        self.cal_enable_chk.setChecked(color_corrector.enabled)
+        self.cal_enable_chk.toggled.connect(self.on_color_calibration_change)
+        layout.addWidget(self.cal_enable_chk)
+
+        cal_card = QFrame(self)
+        cal_card.setObjectName("Card")
+        cal_layout = QVBoxLayout(cal_card)
+        cal_layout.setContentsMargins(12, 12, 12, 12)
+        cal_layout.setSpacing(8)
+
+        self.cal_sliders = {}
+        self.cal_labels = {}
+        specs = [
+            ("gamma", "GAMMA CORRECTION", 100, 300, 220, lambda v: f"{v / 100.0:.2f}"),
+            ("r_gain", "RED GAIN", 40, 120, 100, lambda v: f"{v}%"),
+            ("g_gain", "GREEN GAIN", 40, 120, 82, lambda v: f"{v}%"),
+            ("b_gain", "BLUE GAIN", 40, 120, 88, lambda v: f"{v}%"),
+            ("rgbw_blend", "RGBW WHITE BLEND", 0, 100, 65, lambda v: f"{v}%"),
+            ("white_warmth", "WHITE WARMTH", 0, 100, 50, lambda v: f"{100 - v}% Cool / {v}% Warm"),
+        ]
+
+        for key, title, lo, hi, default, fmt in specs:
+            hdr = QHBoxLayout()
+            hdr.addWidget(QLabel(title, self))
+            hdr.addStretch()
+            val_lbl = QLabel(fmt(default), self)
+            val_lbl.setStyleSheet("color: #89b4fa; font-weight: bold;")
+            hdr.addWidget(val_lbl)
+            cal_layout.addLayout(hdr)
+
+            slider = QSlider(Qt.Horizontal, self)
+            slider.setRange(lo, hi)
+            slider.setValue(default)
+            slider.valueChanged.connect(self.on_color_calibration_change)
+            cal_layout.addWidget(slider)
+
+            self.cal_sliders[key] = (slider, fmt)
+            self.cal_labels[key] = val_lbl
+
+        reset_btn = QPushButton("Reset Defaults", self)
+        reset_btn.clicked.connect(self.reset_color_calibration)
+        cal_layout.addWidget(reset_btn)
+        layout.addWidget(cal_card)
+        layout.addStretch()
+
+    def on_color_calibration_change(self, _=None):
+        color_corrector.enabled = self.cal_enable_chk.isChecked()
+        color_corrector.gamma = self.cal_sliders["gamma"][0].value() / 100.0
+        color_corrector.r_gain = self.cal_sliders["r_gain"][0].value() / 100.0
+        color_corrector.g_gain = self.cal_sliders["g_gain"][0].value() / 100.0
+        color_corrector.b_gain = self.cal_sliders["b_gain"][0].value() / 100.0
+        color_corrector.rgbw_blend = self.cal_sliders["rgbw_blend"][0].value() / 100.0
+        color_corrector.white_warmth = self.cal_sliders["white_warmth"][0].value() / 100.0
+
+        for key, (slider, fmt) in self.cal_sliders.items():
+            self.cal_labels[key].setText(fmt(slider.value()))
+
+        if self.power_state and self.mode_is_rgb and not self.music_chk.isChecked() and not self.screen_chk.isChecked():
+            self.debounce('cal_rgb', self.dispatch_rgb, None)
+
+    def reset_color_calibration(self):
+        color_corrector.reset_defaults()
+        defaults = {
+            "gamma": 220,
+            "r_gain": 100,
+            "g_gain": 82,
+            "b_gain": 88,
+            "rgbw_blend": 65,
+            "white_warmth": 50,
+        }
+        self.cal_enable_chk.blockSignals(True)
+        self.cal_enable_chk.setChecked(True)
+        self.cal_enable_chk.blockSignals(False)
+        for key, val in defaults.items():
+            slider, _ = self.cal_sliders[key]
+            slider.blockSignals(True)
+            slider.setValue(val)
+            slider.blockSignals(False)
+        self.on_color_calibration_change()
+
     def setup_tab_logs(self):
         layout = QVBoxLayout(self.tab_logs)
         layout.setContentsMargins(12, 12, 12, 12)
@@ -1318,23 +1419,24 @@ class WizCyberStudioQt(QMainWindow):
             else:
                 btn.setStyleSheet("background-color: #313244; color: #a6adc8; border-radius: 16px; font-weight: bold;")
 
-    def on_latency_knob_change(self, ms_val: int):
-        self.latency_ms_val = ms_val
-        fps = int(1000.0 / ms_val)
+    def on_latency_knob_change(self, fps_val: int):
+        self.latency_fps_val = fps_val
+        sec = 1.0 / fps_val
+        ms_val = round(sec * 1000.0)
+        text = f"{fps_val} FPS ({ms_val} ms)"
         
         if hasattr(self, 'latency_lbl'):
-            self.latency_lbl.setText(f"{ms_val} ms ({fps} FPS)")
+            self.latency_lbl.setText(text)
             self.latency_slider.blockSignals(True)
-            self.latency_slider.setValue(ms_val)
+            self.latency_slider.setValue(fps_val)
             self.latency_slider.blockSignals(False)
 
         if hasattr(self, 'latency_lbl_music'):
-            self.latency_lbl_music.setText(f"{ms_val} ms ({fps} FPS)")
+            self.latency_lbl_music.setText(text)
             self.latency_slider_music.blockSignals(True)
-            self.latency_slider_music.setValue(ms_val)
+            self.latency_slider_music.setValue(fps_val)
             self.latency_slider_music.blockSignals(False)
 
-        sec = ms_val / 1000.0
         self.screen_sync.set_interval(sec)
         self.music_sync.set_interval(sec)
 
@@ -1401,9 +1503,9 @@ class WizCyberStudioQt(QMainWindow):
             preset = self.get_selected_preset_key()
             self.screen_sync.set_preset(preset)
             self.screen_sync.set_brightness(self.brightness_val)
-            self.screen_sync.set_interval(self.latency_ms_val / 1000.0)
+            self.screen_sync.set_interval(1.0 / self.latency_fps_val)
             self.screen_sync.start()
-            self.log_status(f"Screen Ambilight Started [{preset.upper()} Preset | {self.latency_ms_val}ms]")
+            self.log_status(f"Screen Ambilight Started [{preset.upper()} Preset | {self.latency_fps_val} FPS]")
         else:
             self.screen_sync.stop()
             self.log_status("Screen Ambilight Stopped")
@@ -1421,9 +1523,9 @@ class WizCyberStudioQt(QMainWindow):
             self.music_sync.set_source(src)
             self.music_sync.set_preset(preset)
             self.music_sync.set_brightness(self.brightness_val)
-            self.music_sync.set_interval(self.latency_ms_val / 1000.0)
+            self.music_sync.set_interval(1.0 / self.latency_fps_val)
             self.music_sync.start()
-            self.log_status(f"Music Sync Started [{src.upper()} | {preset.upper()} | {self.latency_ms_val}ms]")
+            self.log_status(f"Music Sync Started [{src.upper()} | {preset.upper()} | {self.latency_fps_val} FPS]")
         else:
             self.music_sync.stop()
             self.log_status("Music Sync Stopped")
@@ -1542,6 +1644,16 @@ class WizCyberStudioQt(QMainWindow):
                 'rgb': self.rgb_val if self.mode_is_rgb else None
             }))
         else:
+            if self.music_chk.isChecked():
+                self.music_chk.setChecked(False)
+            if self.screen_chk.isChecked():
+                self.screen_chk.setChecked(False)
+            if hasattr(self, 'valo_chk') and self.valo_chk.isChecked():
+                self.valo_chk.setChecked(False)
+            self.music_sync.stop()
+            self.screen_sync.stop()
+            self.valorant_engine.stop()
+
             self.power_btn.setText("🔌 POWER: OFF")
             self.power_btn.setObjectName("PowerOffBtn")
             self.command_queue.put(('turn_off', {}))

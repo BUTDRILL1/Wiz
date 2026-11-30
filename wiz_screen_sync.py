@@ -11,6 +11,8 @@ from typing import Optional, Tuple
 import mss
 import numpy as np
 
+from wiz_color import color_corrector
+
 logger = logging.getLogger("WizScreenSync")
 
 
@@ -92,7 +94,7 @@ class WizScreenSync:
         dimming = max(10, min(100, int(brightness)))
         payload = json.dumps({
             "method": "setPilot",
-            "params": {"r": r, "g": g, "b": b, "dimming": dimming}
+            "params": color_corrector.to_pilot_params(r, g, b, dimming)
         }).encode('utf-8')
         try:
             self.sock.sendto(payload, (self.bulb_ip, 38899))
